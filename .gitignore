@@ -2,6 +2,7 @@
 fyer_code/
 .streamlit/secrets.toml
 grafana_credentials.json
+db_credentials.json
 
 # runtime logs — actual filenames have no leading dot, unlike the old rule
 fyersApi.log

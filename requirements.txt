@@ -4,3 +4,5 @@ openpyxl
 yfinance>=0.2
 fyers-apiv3
 requests
+sqlalchemy>=2.0
+pymysql

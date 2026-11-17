@@ -47,7 +47,7 @@ PORTFOLIO_SUMMARY_HEADER = ["Algo", "Server", "Portfolio Executed Users",
 DEFAULT_PORTFOLIO_PATTERN = "QS"
 
 
-def read_mlob(source, name=None):
+def read_mlob(source, name=None, keep_key_cols=False):
     """Read the Multileg Orders file (Excel or CSV; path or file-like),
     keeping the columns the analysis needs and the COMPLETE rows.
 
@@ -55,7 +55,9 @@ def read_mlob(source, name=None):
     on MLOB_KEY_COLS BEFORE the COMPLETE filter, so a duplicated row cannot
     double-count a portfolio's orders or PnL. The key columns that the
     analysis itself does not use are read only for this check and then
-    dropped."""
+    dropped — UNLESS `keep_key_cols=True` (for persisting the raw rows to
+    the database, where Date/Order ID/Symbol are real data worth keeping,
+    not just transient key material)."""
     filename = str(name or getattr(source, "name", source)).lower()
     wanted = MLOB_COLS + [c for c in MLOB_KEY_EXTRA_COLS if c not in MLOB_COLS]
     if filename.endswith(".csv"):
@@ -79,7 +81,8 @@ def read_mlob(source, name=None):
             df = df.drop_duplicates(subset=MLOB_KEY_COLS, keep="first")
 
     df = df[df["Status"].astype(str).str.strip().str.upper() == "COMPLETE"].copy()
-    return df[[c for c in MLOB_COLS if c in df.columns]], report
+    keep = MLOB_COLS + (MLOB_KEY_EXTRA_COLS if keep_key_cols else [])
+    return df[[c for c in keep if c in df.columns]], report
 
 
 def portfolio_groups(mlob_df, allocations=None):

@@ -14,6 +14,7 @@ and offers exactly two downloads:
   * DOR_<date>.html — the styled, client-shareable summary report
 """
 
+import csv
 import importlib.util
 import io
 import json
@@ -26,6 +27,7 @@ import pandas as pd
 import streamlit as st
 from openpyxl import Workbook
 
+import index_io
 import marketdata
 import summary as seg
 from dor import build_dor_html
@@ -83,7 +85,7 @@ from tradevalue import _user_key as tv_user_key
 # returned by _process_all gains, loses or renames a field: it both busts the
 # st.cache_data entry and invalidates any session_state result an older build
 # left behind, so a shape change asks for a re-Process instead of crashing.
-STATE_VERSION = "yfinance-and-uploaded-volume-v27"
+STATE_VERSION = "yfinance-and-uploaded-volume-v28-db-raw"
 
 # One-time logging setup. Streamlit re-runs this module on every interaction,
 # so guard against stacking a handler per rerun.
@@ -95,6 +97,7 @@ if not logging.getLogger().handlers:
 logger = logging.getLogger("dor.app")
 
 st.set_page_config(page_title="Daily Operations Report", layout="wide")
+
 st.title("Daily Operations Report")
 st.caption(
     "Pick the DTE in the sidebar, upload the three inputs (plus the optional MLOB for the "
@@ -139,6 +142,73 @@ def _load_volume_fetcher():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _write_premium_workbook(results, buf):
+    """One sheet per index ATTEMPTED (not only the ones that succeeded) —
+    `time | Premium`, same note-on-failure convention as volume_fetcher's
+    write_workbook, so both downloads read the same way.
+
+    `results` is {index: (rows, reason)}: reason is None on success, or the
+    real cause — Grafana is MegaServe's own local, live-fetched dashboard,
+    not a public API, so a failure here almost always means a specific,
+    checkable thing (no instance currently running that index, the Grafana
+    host being unreachable, a non-trading day) rather than a generic
+    timeout — and that reason is worth keeping next to the data, not just
+    shown once on screen and lost on the next rerun."""
+    from openpyxl.styles import Font as _PremFont
+
+    book = Workbook()
+    book.remove(book.active)
+    for index in ("NIFTY", "SENSEX", "BANKNIFTY"):
+        if index not in results:
+            continue
+        rows, reason = results[index]
+        sheet = book.create_sheet(index.lower())
+        sheet.append(["time", "Premium"])
+        for cell in sheet[1]:
+            cell.font = _PremFont(bold=True)
+        for when, value in rows:
+            sheet.append([when.strftime("%Y-%m-%d %H:%M:%S"), float(value)])
+        sheet.column_dimensions["A"].width = 20
+        sheet.column_dimensions["B"].width = 12
+        sheet.freeze_panes = "A2"
+        for row in sheet.iter_rows(min_row=2, min_col=2, max_col=2):
+            row[0].number_format = "#,##0"
+        # naming the real reason is the point — see the docstring above
+        note = (f"no data: {reason}" if reason
+                else f"{len(rows):,} rows" if rows else "")
+        if note:
+            cell = sheet.cell(row=1, column=4, value=note)
+            cell.font = _PremFont(italic=True, color="B00000" if reason else "555555")
+    book.save(buf)
+    return buf
+
+
+# The actual parsing lives in index_io.py (no Streamlit import), so
+# backfill_upload.py can read the exact same file shapes without importing
+# this whole page. Kept as a local name since every call site below was
+# already written against `_read_index_sheets`.
+_read_index_sheets = index_io.read_index_sheets
+
+
+def _split_premium_workbook(workbook_bytes):
+    """({index: _Fetched}, {index: rows}) from the combined premium
+    workbook "Fetch index premium now" already produces for download — so
+    Manual mode uploads ONE file instead of one per index. `rows` (plain
+    [[time, value], ...]) is returned alongside the _Fetched objects so a
+    database save can reuse the same parse rather than re-opening the
+    workbook a second time."""
+    by_index = _read_index_sheets(workbook_bytes)
+    files = {}
+    for index, rows in by_index.items():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["time", "Premium"])
+        writer.writerows(rows)
+        files[index] = _Fetched(buf.getvalue().encode("utf-8-sig"),
+                                f"{index} premium (from uploaded workbook).csv")
+    return files, by_index
 
 
 # ---------------------------------------------------------------------------
@@ -295,26 +365,114 @@ with in5:
         type=["xlsx", "xlsm", "xls", "csv"],
     )
 # One ATM premium file per index, each optional — only the charted index's
-# file is read, so uploading all three costs nothing. Hidden in Automated mode,
-# where the fetch happens at the chart instead: the date it needs is read from
-# the data and is not known this early.
+# file is read, so uploading all three costs nothing. In Automated mode, the
+# chart still fetches lazily on its own (one Grafana call, only the charted
+# index) if this button is never pressed — but pressing it walks every
+# enabled index up front, same shape as the volume fetch above, and offers a
+# downloadable workbook; the chart then reuses this result instead of
+# calling Grafana a second time for the same index/date.
 premium_files = {}
 if AUTOMATED:
-    st.caption("**ATM premium** — fetched from Grafana for the charted index, "
-               "using the report's own date. Switch **Data source** to "
-               "**Manual** in the sidebar to upload the files instead.")
+    st.caption("**ATM premium** — fetched from Grafana, per index, for the "
+               "**Fetch date** set in the sidebar. Switch **Data source** to "
+               "**Manual** there to upload the files instead.")
+    _prem_indexes = [i for i in marketdata.INDEX_SYMBOLS if fetch_enabled.get(i, True)]
+    _pb1, _pb2 = st.columns([1, 3])
+    with _pb1:
+        _run_premium = st.button("Fetch index premium now", key="run_premium_fetch",
+                                 disabled=not _prem_indexes)
+    with _pb2:
+        st.caption(
+            (f"Pulls Synthetic Premium for {', '.join(_prem_indexes)} from "
+             "Grafana — MegaServe's own live dashboard, so a failure here "
+             "names a specific, checkable cause (no instance currently "
+             "running that index, the host unreachable, a non-trading day) "
+             "rather than a generic timeout.")
+            if _prem_indexes else
+            "No index selected above (the same per-index toggles as the "
+            "volume fetch) — nothing to run."
+        )
+    if _run_premium and _prem_indexes:
+        import premium_fetcher
+        with st.spinner(f"Fetching premium for {', '.join(_prem_indexes)}…"):
+            _prem_results = {}
+            for _idx in _prem_indexes:
+                try:
+                    _rows = premium_fetcher.fetch(_idx, fetch_date)
+                    _reason = None if _rows else (
+                        f"Grafana returned no premium for {_idx} on "
+                        f"{fetch_date:%d-%b-%Y} — confirmed the underlying "
+                        "Redis data goes back weeks, so this is more likely "
+                        "a non-trading day, or the instances having rotated "
+                        f"which index they run since then.")
+                except SystemExit as exc:
+                    # premium_fetcher.fetch() raises SystemExit with the real,
+                    # specific cause (e.g. "no Grafana instance is running
+                    # SENSEX right now") — that text IS the reason, not a
+                    # generic "fetch failed", and it is kept verbatim below.
+                    _rows, _reason = [], (str(exc).strip() or "Grafana fetch failed")
+                except Exception as exc:
+                    _rows, _reason = [], f"{type(exc).__name__}: {exc}"
+                _prem_results[_idx] = (_rows, _reason)
+            st.session_state["premium_fetch_results"] = _prem_results
+            st.session_state["premium_fetch_date"] = fetch_date.isoformat()
+            _prem_buf = io.BytesIO()
+            _write_premium_workbook(_prem_results, _prem_buf)
+            st.session_state["premium_workbook_bytes"] = _prem_buf.getvalue()
+        _prem_failed = {idx: why for idx, (rows, why) in _prem_results.items() if why}
+        if _prem_failed:
+            st.warning("Fetched with issues: " + "; ".join(
+                f"{idx} — {why}" for idx, why in _prem_failed.items()))
+        else:
+            st.success(f"Fetched premium for {', '.join(_prem_indexes)}.")
+        try:
+            import db_writer
+            db_writer.save_index_premium(
+                fetch_date, {idx: rows for idx, (rows, _why) in _prem_results.items()})
+        except ImportError:
+            pass
+        except Exception as exc:
+            st.caption(f"ℹ️ Database save skipped for index_premium: {exc}")
+    if fetch_date != date.today():
+        st.caption(f"⏰ Fetching premium for **{fetch_date:%d-%b-%Y}**, not today.")
+    if st.session_state.get("premium_workbook_bytes"):
+        st.download_button(
+            "Download the fetched premium workbook",
+            data=st.session_state["premium_workbook_bytes"],
+            file_name=(f"option_premium_"
+                      f"{st.session_state.get('premium_fetch_date', date.today().isoformat())}.xlsx"),
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_premium_workbook",
+        )
 else:
-    st.caption("**ATM premium data** (optional) — adds the premium line to the "
-               "intraday chart. Only the charted index's file is used.")
-    _prem_cols = st.columns(3)
-    for _col, _idx in zip(_prem_cols, marketdata.INDEX_SYMBOLS):
-        with _col:
-            premium_files[_idx] = st.file_uploader(
-                f"{_idx} premium ({marketdata.INDEX_ABBR[_idx]})",
-                type=["csv", "xlsx", "xlsm", "xls"], key=f"prem_file_{_idx}",
-                help="Any CSV/Excel with a time column and a premium value — "
-                     "the columns are auto-detected and correctable below.",
-            )
+    st.caption("**ATM premium** (optional) — upload the ONE combined premium "
+               "workbook (the file \"Fetch index premium now\" produces in "
+               "Automated mode — one sheet per index, time | Premium). Each "
+               "index's sheet is read automatically; no more uploading one "
+               "file per index by hand.")
+    _premium_workbook_file = st.file_uploader(
+        "Premium workbook (nifty / sensex / banknifty sheets)",
+        type=["xlsx", "xlsm"], key="premium_workbook_upload",
+        help="From \"Fetch index premium now\" (switch Data source to "
+             "Automated, run it, download it, switch back here) — or "
+             "forwarded from whoever last ran that. A single-index CSV "
+             "from before this change is no longer accepted here.",
+    )
+    if _premium_workbook_file is not None:
+        try:
+            _split_files, _split_rows = _split_premium_workbook(
+                _premium_workbook_file.getvalue())
+        except Exception as exc:
+            st.error(f"Could not read the premium workbook: {exc}")
+        else:
+            premium_files.update(_split_files)
+            st.session_state["premium_upload_rows"] = _split_rows
+            if _split_files:
+                st.caption("📄 Premium loaded for " + ", ".join(sorted(_split_files))
+                          + " from the uploaded workbook.")
+            else:
+                st.warning("No premium data found in any sheet of the "
+                          "uploaded workbook — check it's the right file.")
 # Market volume for the chart's third panel. In Automated mode this runs
 # volume_fetcher.py's own fetch() in-process — still one paced Fyers call per
 # strike (~90s/index), so a button rather than something that runs on every
@@ -365,6 +523,17 @@ if AUTOMATED and _volume_fetcher_mod is not None:
                         f"{idx} — {why}" for idx, why in _vol_failed.items()))
                 else:
                     st.success(f"Fetched option volume for {', '.join(_vol_indexes)}.")
+                # saved per attempted index, points only — a failed index's
+                # empty list still clears any stale prior rows for that
+                # index/date, same reasoning as the account-level save above
+                try:
+                    import db_writer
+                    db_writer.save_index_vol(
+                        fetch_date, {idx: r[0] for idx, r in _vol_results.items()})
+                except ImportError:
+                    pass
+                except Exception as exc:
+                    st.caption(f"ℹ️ Database save skipped for index_vol: {exc}")
             except Exception as exc:
                 st.error(f"Volume fetch failed: {type(exc).__name__}: {exc}")
     if st.session_state.get("volume_workbook_bytes"):
@@ -390,6 +559,11 @@ volume_file = st.file_uploader(
          "`volume` columns. Adds the market-volume line to the chart's volume "
          "panel, on the same scale as MS volume so the two read as a share.",
 )
+if volume_file is not None:
+    try:
+        st.session_state["volume_upload_rows"] = _read_index_sheets(volume_file.getvalue())
+    except Exception:
+        pass  # a bad upload fails loudly later, where it's actually read for the chart
 
 with in6:
     summary2_file = st.file_uploader(
@@ -745,12 +919,16 @@ def _process_all(ob_bytes, ob_name, mtm_bytes, mtm_name, mtm2_bytes, mtm2_name,
             [o for o in all_orders if o.segment == segment], allocations,
             type_map, bands)
 
-    # Portfolio analysis (optional MLOB)
+    # Portfolio analysis (optional MLOB). Read a SECOND time with
+    # keep_key_cols=True for db_raw below — the analysis path above does not
+    # need Date/Order ID/Symbol, but persisting the raw rows does.
     pf_groups = None
     mlob_dup = None
+    mlob_raw = None
     if mlob_bytes:
         mlob, mlob_dup = read_mlob(io.BytesIO(mlob_bytes), mlob_name)
         pf_groups = portfolio_groups(mlob, allocations)
+        mlob_raw, _ = read_mlob(io.BytesIO(mlob_bytes), mlob_name, keep_key_cols=True)
 
     return {
         "tv_rows": tv_rows,
@@ -791,7 +969,104 @@ def _process_all(ob_bytes, ob_name, mtm_bytes, mtm_name, mtm2_bytes, mtm2_name,
             (str(u), str(a)) for c in (comp, comp2) if c is not None
             for u, a in zip(c["UserID"], c["All User ID"]) if str(a)
         }),
+        # RAW pieces, kept only so the database save (below, OUTSIDE this
+        # @st.cache_data function — a cache hit would skip a DB write made
+        # in here) has something to write without re-parsing every file a
+        # second time. comp_df/comp2_df are the compiled sheet BEFORE
+        # prepare_comp's enrichment — the raw columns a "user_mtm" table
+        # row should carry, not the derived Type/AdjRealized/etc comp has.
+        "db_raw": {
+            "all_users": all_users,
+            "all_orders": all_orders,
+            "comp_df": comp_df,
+            "comp2_df": comp2_df,
+            "mlob_raw": mlob_raw,
+        },
     }
+
+
+def _save_to_database(result, dte):
+    """Persist one Process run's account-level data — all_user, orderbook,
+    user_mtm, multileg_orders — into the `dor` MySQL database, overwriting
+    that date. Runs for BOTH Automated and Manual mode identically: this
+    reads only `result["db_raw"]`, which _process_all() builds the same
+    way regardless of data_source.
+
+    `dte` is the sidebar's own current DTE selection, passed in explicitly
+    (rather than read as a global) — at live-save time this IS the DTE the
+    report was actually run with, no filename to parse the way
+    backfill_upload.py has to for an already-produced day-folder.
+
+    A missing/misconfigured database is a WARNING, not an error — DOR must
+    keep working for anyone who has not run setup_database.py yet, or
+    whose MySQL happens to be down today. The xlsx/html the user actually
+    came for has already been produced by the time this runs."""
+    import datetime as _dt
+
+    try:
+        report_date = _dt.datetime.strptime(result["date"], "%d-%m-%Y").date()
+    except (ValueError, TypeError):
+        st.warning(
+            "⚠️ Could not save to the database — no report date could be "
+            f"read from the compiled MTM's Date column (got {result['date']!r}). "
+            "The xlsx/html downloads below are unaffected."
+        )
+        return
+
+    try:
+        import db_writer
+    except ImportError as exc:
+        st.caption(f"ℹ️ Database save skipped — {exc}.")
+        return
+
+    raw = result["db_raw"]
+    try:
+        n_users = db_writer.save_all_user(report_date, raw["all_users"])
+        n_orders = db_writer.save_orderbook(report_date, raw["all_orders"])
+        n_mtm = db_writer.save_user_mtm(report_date, raw["comp_df"], raw["comp2_df"])
+        n_mlob = (db_writer.save_multileg_orders(report_date, raw["mlob_raw"])
+                 if raw["mlob_raw"] is not None else 0)
+        db_writer.save_report_dte(report_date, dte)
+    except Exception as exc:
+        st.warning(
+            f"⚠️ Saved the report, but the database write failed for "
+            f"{report_date:%d-%b-%Y}: {type(exc).__name__}: {exc}\n\n"
+            "The xlsx/html downloads below are unaffected — only the "
+            "database history for this date did not update."
+        )
+        return
+
+    st.caption(
+        f"💾 Saved to database for **{report_date:%d-%b-%Y}** (**{dte}**) — "
+        f"{n_users} all_user, {n_orders} orderbook, {n_mtm} user_mtm"
+        + (f", {n_mlob} multileg_orders" if raw["mlob_raw"] is not None else "")
+        + " row(s)."
+    )
+
+    # index_vol / index_premium — Manual mode's uploaded-workbook sources.
+    # (Automated mode saves these separately, right where it fetches them,
+    # since Process doesn't re-fetch what the fetch buttons already pulled.)
+    # Same "warning, not error" treatment as the block above: a bad save
+    # here must never block the xlsx/html downloads the user is here for.
+    _vol_rows = st.session_state.get("volume_upload_rows")
+    if _vol_rows:
+        try:
+            _n_vol = db_writer.save_index_vol(report_date, _vol_rows)
+            st.caption("💾 Saved uploaded index_vol for "
+                      + ", ".join(f"{idx} ({n})" for idx, n in _n_vol.items()) + ".")
+        except Exception as exc:
+            st.warning(f"⚠️ Database save failed for the uploaded index_vol "
+                      f"({report_date:%d-%b-%Y}): {type(exc).__name__}: {exc}")
+
+    _prem_rows = st.session_state.get("premium_upload_rows")
+    if _prem_rows:
+        try:
+            _n_prem = db_writer.save_index_premium(report_date, _prem_rows)
+            st.caption("💾 Saved uploaded index_premium for "
+                      + ", ".join(f"{idx} ({n})" for idx, n in _n_prem.items()) + ".")
+        except Exception as exc:
+            st.warning(f"⚠️ Database save failed for the uploaded index_premium "
+                      f"({report_date:%d-%b-%Y}): {type(exc).__name__}: {exc}")
 
 
 def _signature():
@@ -842,6 +1117,7 @@ if process_clicked:
             "state_version": STATE_VERSION,
             "slip_algo_options": [seg._algo_val(a) for a in sorted(_all_algos, key=float)],
         }
+        _save_to_database(result, dte)
     except Exception as exc:
         st.error(f"Processing failed: {exc}")
 
@@ -1664,25 +1940,60 @@ for chart_index in _chart_choices:
             "chosen in the report."
         )
 
-    # ---- Premium line — fetched, or the charted index's own upload ----
-    # Automated fetches HERE rather than beside the uploaders, for two reasons:
-    # the date is read from the data and is not known that early, and only the
-    # charted index is ever drawn — so this is one Grafana call, not three.
+    # ---- Premium line — reused from the button, fetched here, or uploaded ----
+    # Preference order: a file uploaded into this index's slot (Manual mode)
+    # > the "Fetch index premium now" button's result for this index/date, if
+    # that was pressed > a lazy fetch here as a last resort, for exactly the
+    # case the button does not cover — the date is read from the data and is
+    # not known that early, so a button run against a DIFFERENT date (or
+    # never pressed at all) still falls through to one Grafana call here,
+    # same as before this button existed.
     premium_file = premium_files.get(chart_index)
-    if (premium_file is None and AUTOMATED and chart_payload is not None
-            and not fetch_enabled.get(chart_index, True)):
+    _premium_handled = False
+    if premium_file is None and AUTOMATED and chart_payload is not None:
+        _fetched_results = st.session_state.get("premium_fetch_results") or {}
+        _fetched_date = st.session_state.get("premium_fetch_date")
+        if chart_index in _fetched_results and _fetched_date == market_date.isoformat():
+            _premium_handled = True
+            _rows, _reason = _fetched_results[chart_index]
+            if _rows:
+                import premium_fetcher
+                premium_file = _Fetched(
+                    premium_fetcher.csv_text(_rows).encode("utf-8-sig"),
+                    premium_fetcher.filename(chart_index, market_date))
+                st.caption("🔗 Premium reused from the **Fetch index premium "
+                           f"now** run above — `{premium_file.name}`.")
+            else:
+                # the real cause from the button's own fetch, named verbatim —
+                # Grafana is MegaServe's own live dashboard, so this is a
+                # specific, checkable reason (no instance running this index
+                # right now, host unreachable, non-trading day), not a vague
+                # "fetch failed"
+                st.error(
+                    f"**The Fetch index premium now run above failed for "
+                    f"{chart_index}.**\n\n{_reason}\n\n"
+                    "Press the button again, or switch **Data source** to "
+                    "**Manual** in the sidebar and upload the "
+                    f"{marketdata.INDEX_ABBR.get(chart_index, chart_index)} "
+                    "premium file."
+                )
+    if (premium_file is None and not _premium_handled and AUTOMATED
+            and chart_payload is not None and not fetch_enabled.get(chart_index, True)):
         st.caption(f"⏸️ Automated fetch is off for **{chart_index}** — the "
                    "chart shows the index and the lots dots only. Turn it on "
                    "in the sidebar to fetch its premium from Grafana.")
-    if (premium_file is None and AUTOMATED and chart_payload is not None
-            and fetch_enabled.get(chart_index, True)):
+    if (premium_file is None and not _premium_handled and AUTOMATED
+            and chart_payload is not None and fetch_enabled.get(chart_index, True)):
         try:
             _bytes, _name = _premium_bytes(chart_index, market_date)
             premium_file = _Fetched(_bytes, _name)
             st.caption(f"🔗 Premium fetched from Grafana — `{_name}`.")
         except Exception as exc:
             # loud, not a silent fall back to an empty uploader: a report that
-            # quietly lost its premium line is a report nobody notices is wrong
+            # quietly lost its premium line is a report nobody notices is wrong.
+            # str(exc) here is _premium_bytes' own RuntimeError text, which
+            # already carries the real cause from Grafana/premium_fetcher
+            # verbatim (not a generic "fetch failed") — see its docstring.
             st.error(
                 f"**Grafana premium fetch failed for {chart_index}.**\n\n"
                 f"{exc}\n\n"

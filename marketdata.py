@@ -30,6 +30,7 @@ import base64
 import json
 import logging
 import os
+import threading
 import time
 from datetime import date, datetime, timedelta
 
@@ -654,9 +655,22 @@ def mids_from(levels, manual=None):
 # Two hard limits, both reported rather than papered over:
 #   * Fyers delists an expiry once it has passed, so a report built after its
 #     own expiry gets no market volume at all.
-#   * The data API is rate limited (HTTP 429 "request limit reached") at
-#     roughly 10/second and 200/minute, so a 200-strike chain is paced and
-#     takes about a minute. Un-paced it silently returns short.
+#   * The data API is rate limited (HTTP 429 "request limit reached"). This is
+#     a per-ACCOUNT PLAN limit, not a fixed platform ceiling — it was ~200/min
+#     until Fyers' own error text named it as 50/min on the Standard plan
+#     (19-10-26: 91 of 202 NIFTY strikes failed, paced at the old 170/min).
+#     Fyers' own plans-and-limits page (fyers.in/api-docs/v3/getting-started/
+#     plans-and-limits/, updated 16-10-26) now spells out the Standard plan's
+#     Data API ceiling precisely: 5 req/SECOND, 50 req/minute, 5,000 req/day —
+#     and going over the per-minute cap more than 3 times IN ONE DAY gets the
+#     account blocked for the rest of that day, not just throttled. That is
+#     why pacing lives inside _throttled() itself now (applied before EVERY
+#     Data API call, not just the per-strike history loop that remembered to
+#     sleep) and why a real 429 backs off a full minute instead of a quick
+#     exponential retry — retrying fast into the same minute window just
+#     trips the cap again and spends one of the day's three strikes for
+#     nothing. If the account plan changes again, Fyers' error text names the
+#     real number — _FYERS_MIN_INTERVAL should track it, not be left to guess.
 
 def parse_expiry(text, day=None):
     """The dashboard's free-text expiry ("28JUL26", "13-08-2026") as a date.
@@ -678,21 +692,113 @@ def parse_expiry(text, day=None):
     return None
 
 
-_FYERS_MIN_INTERVAL = 0.35        # ~170 calls/min, inside the 200/min ceiling
-_FYERS_RETRIES = 3
+_FYERS_MIN_INTERVAL = 1.3         # ~46 calls/min, inside the 50/min Standard-plan ceiling
+_FYERS_RETRIES = 5
+
+
+_last_fyers_call = 0.0
+# Guards both the pace-check-then-call-then-stamp sequence below and
+# _last_fyers_call itself. Streamlit runs one process shared by every
+# browser tab/session, so two overlapping fetches (two tabs, two people,
+# or a page rerunning while a multi-minute fetch was still in flight) are
+# two THREADS racing on that one module-level timestamp with no lock —
+# confirmed live 03-11-26: paired rate-limit warnings ~1s apart, and the
+# same index's chain logged twice with different strike counts in the same
+# run, both symptoms of two concurrent fetches each thinking they alone
+# had the full 46/min budget. The lock below makes every call, process-
+# wide, actually wait its turn, so two overlapping fetches share one real
+# queue instead of each pacing against its own copy of the clock.
+_fyers_call_lock = threading.Lock()
+
+# Fyers has used at least THREE different spellings for "you hit the rate
+# limit" during this project alone: HTTP 429, application code -429, and
+# (confirmed live 03-11-26, now also in Fyers' own appendix table) code
+# -360 — all three documented as the SAME condition, same message shape
+# ("...Standard plan limit of 50 requests/minute..."). Chasing each new
+# code number one at a time is a losing game, so this matches on the
+# MESSAGE text instead, which has stayed stable even as the code changed
+# twice — catches whatever Fyers calls it next, as long as the wording
+# keeps mentioning the limit/plan.
+_RATE_LIMIT_CODES = {-360, -429, 429}
+_RATE_LIMIT_WORDS = ("rate limit", "requests/second", "requests/minute",
+                     "requests/day", "upgrade to prime")
+
+
+def _is_rate_limit(resp):
+    if resp.get("code") in _RATE_LIMIT_CODES:
+        return True
+    text = str(resp.get("message") or "").lower()
+    return any(w in text for w in _RATE_LIMIT_WORDS)
 
 
 def _throttled(call, *args):
-    """One Fyers call, paced and retried past 429. Returns {} if it never lands."""
-    for attempt in range(_FYERS_RETRIES):
-        resp = call(*args) or {}
-        if resp.get("code") != 429:
-            return resp
-        wait = 2 ** attempt
-        logger.warning("fyers rate limit — waiting %ss", wait)
-        time.sleep(wait)
-    logger.error("fyers still rate limited after %d retries", _FYERS_RETRIES)
-    return {}
+    """One Fyers Data-API call: globally paced, then retried past a real
+    rate limit AND past one-off blips.
+
+    PACING applies here, before every call, regardless of call site — not
+    only inside the one per-strike loop that remembered to sleep. A
+    chain_expiries()/_chain_symbols() optionchain lookup fired back-to-back
+    for NIFTY/SENSEX/BANKNIFTY with no delay is just as much a Data API
+    call, and the Standard plan's 5 req/second ceiling (see the note above
+    _FYERS_MIN_INTERVAL) does not care which function made the call.
+
+    RETRY splits into two cases, because they mean different things now
+    that going over the per-minute cap more than 3 times in a day gets the
+    whole account blocked for the rest of it:
+      - _is_rate_limit(resp) means the cap was genuinely hit. Retrying
+        immediately would just hit it again inside the same minute window
+        and spend one of today's three strikes for nothing, so this backs
+        off a full minute and gives up after 2 such backoffs rather than 5.
+      - anything else (confirmed live 19-10-26: a plain {"code": -99,
+        "message": "Bad request"} for ONE call in an otherwise clean run —
+        1 of 202 NIFTY strikes that day, a whole SENSEX expiry lookup on
+        another run — gone on immediate retry) gets the fast exponential
+        retry, same as a permanent error like {"code": -300, "message":
+        "Please provide a valid symbol"} would, just so its real message
+        reaches the caller instead of looking identical to a transient
+        blip.
+
+    Returns the API's OWN last response even when retries are exhausted —
+    not a blank {} — so a caller can see the real code/message rather than
+    a generic blank result."""
+    global _last_fyers_call
+    resp = {}
+    rate_limit_backoffs = 0
+    # The WHOLE attempt-and-retry sequence is one critical section, not just
+    # each individual call — a 60s rate-limit backoff has to hold the account
+    # idle process-wide, or a second concurrent fetch (another tab, another
+    # person) would slip a call in during that exact cooldown window and
+    # almost certainly draw ANOTHER strike against today's 3-strike block,
+    # which is the one thing this backoff exists to avoid.
+    with _fyers_call_lock:
+        for attempt in range(_FYERS_RETRIES):
+            wait_for_pace = _FYERS_MIN_INTERVAL - (time.monotonic() - _last_fyers_call)
+            if wait_for_pace > 0:
+                time.sleep(wait_for_pace)
+            resp = call(*args) or {}
+            _last_fyers_call = time.monotonic()
+            if resp.get("s") != "error":
+                return resp
+            if _is_rate_limit(resp):
+                rate_limit_backoffs += 1
+                if rate_limit_backoffs > 2:
+                    logger.error("fyers rate limit (code %s) hit again after "
+                                 "backing off twice — stopping rather than "
+                                 "risking today's 3-strike account block",
+                                 resp.get("code"))
+                    return resp
+                logger.warning("fyers rate limit (code %s: %s) — backing off "
+                               "60s (%d/2)", resp.get("code"), resp.get("message"),
+                               rate_limit_backoffs)
+                time.sleep(60)
+                continue
+            wait = 2 ** attempt
+            logger.warning("fyers error (code %s: %s) — retrying in %ss",
+                           resp.get("code"), resp.get("message"), wait)
+            time.sleep(wait)
+        logger.error("fyers call still failing after %d retries (code %s: %s)",
+                     _FYERS_RETRIES, resp.get("code"), resp.get("message"))
+        return resp
 
 
 def _chain_symbols(client, index, day, expiry):
@@ -765,7 +871,8 @@ def fetch_index_option_volume(day, index, expiry=None, interval="1"):
 
     per_minute, blank, failed = {}, 0, []
     for symbol in symbols:
-        time.sleep(_FYERS_MIN_INTERVAL)
+        # pacing is now applied inside _throttled() itself, globally, so a
+        # second sleep here would just double it up
         resp = _throttled(client.history,
                           {"symbol": symbol, "resolution": interval,
                            "date_format": "1", "range_from": day.isoformat(),
@@ -829,7 +936,15 @@ def chain_expiries(index):
             dates.append(_as_date(str(row["date"]).replace("-", "/")))
         except (KeyError, ValueError):
             continue
-    return sorted(dates), None if dates else "Fyers listed no expiries"
+    if dates:
+        return sorted(dates), None
+    if chain.get("s") == "error":
+        return [], (f"Fyers error for {index} after {_FYERS_RETRIES} retries "
+                    f"(code {chain.get('code')}: "
+                    f"{chain.get('message') or 'no message'}) — not a real "
+                    "'no expiries', try again shortly")
+    return [], (f"Fyers listed no expiries for {index} "
+                f"({chain.get('message') or 'empty option chain'})")
 
 
 # ---------------------------------------------------------------------------

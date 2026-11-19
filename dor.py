@@ -105,7 +105,15 @@ def _tv_summary_table(tv_summary, user_obs=None, table_id="tv-summary"):
                 f'<td class="txt"></td><td></td>'
                 f"<td>{_esc(o['user_id'])}{note}</td>"
                 f"<td>{_esc(o['server'])}</td>"
-                f"<td>{_money(o['lots'])} lots</td>"
+                # the outlier verdict is judged on lots_per_cr (same unit as
+                # the "Median Lots per Cr" column above), not the user's raw
+                # lot count — showing the raw count alone here made an
+                # ordinary-looking "49 lots" look unremarkable even though,
+                # normalised to this user's own allocation, it is a 196
+                # lots/Cr outlier. Both numbers are shown so the raw count
+                # stays traceable.
+                f"<td>{_money(o['lots_per_cr']) if o.get('lots_per_cr') is not None else '&mdash;'}"
+                f" lots/Cr ({_money(o['lots'])} lots)</td>"
                 f'<td colspan="2" class="{cls}">{_esc(o["outlier"])}</td>'
                 "</tr>"
             )
@@ -121,6 +129,63 @@ def _tv_summary_table(tv_summary, user_obs=None, table_id="tv-summary"):
       <thead><tr>
         <th class="txt">Algo</th><th>Type</th><th>Total Users</th><th>Median Lots per Cr</th>
         <th>Below</th><th>In</th><th>Above</th>
+      </tr></thead>
+      <tbody>{''.join(body)}</tbody>
+    </table>"""
+
+
+def _tv_metric_cells(d):
+    return (f"<td>{_money(d['users'])}</td><td>{_money(d['orders'])}</td>"
+            f"<td>{_money(d['lots'])}</td><td>{_esc(format_crore(d['trade_value']))}</td>")
+
+
+def _tv_pivot_table(pivot, table_id):
+    """Trade Value's own Algo -> Int / Pos+Int -> Server drill-down pivot —
+    same click-to-expand interaction and visual structure as the
+    Segregation pivot above (_pivot_table): a collapsed Grand Total row per
+    algo, expanding into its Int / Pos+Int sub-totals, expanding those into
+    per-server detail. Users / Orders / Total Lots / Trade Value are the
+    SAME four metrics as the per-index KPI cards, just nested three levels
+    instead of pooled — tradevalue.trade_value_pivot()'s own output."""
+    if not pivot:
+        return '<div class="empty-note">No data.</div>'
+    body = []
+    for i, algo_row in enumerate(pivot):
+        akey = f"{table_id}-a{i}"
+        body.append(
+            f'<tr class="algototal lvl1" data-key="{akey}">'
+            f'<td class="txt"><span class="caret">&#9656;</span>Grand Total</td>'
+            f'<td class="txt">{_esc(algo_row["algo"]) or "&mdash;"}</td>'
+            f'<td class="txt">{algo_row["server_count"]}</td>'
+            f"{_tv_metric_cells(algo_row)}</tr>"
+        )
+        for j, type_row in enumerate(algo_row["types"]):
+            tkey = f"{akey}t{j}"
+            body.append(
+                f'<tr class="subtotal lvl2 hidden" data-parent="{akey}" data-key="{tkey}">'
+                f'<td class="txt"><span class="caret">&#9656;</span>{_esc(type_row["user_type"]) or "&mdash;"}</td>'
+                f'<td class="txt">{_esc(algo_row["algo"]) or "&mdash;"}</td>'
+                f'<td class="txt">{type_row["server_count"]}</td>'
+                f"{_tv_metric_cells(type_row)}</tr>"
+            )
+            for s in type_row["servers"]:
+                body.append(
+                    f'<tr class="lvl3 hidden" data-parent="{tkey}">'
+                    f'<td class="txt"></td>'
+                    f'<td class="txt">{_esc(algo_row["algo"]) or "&mdash;"}</td>'
+                    f'<td class="txt">{_esc(s["server"]) or "&mdash;"}</td>'
+                    f"{_tv_metric_cells(s)}</tr>"
+                )
+    return f"""
+    <div class="pivot-tools" data-target="{table_id}">
+      <button type="button">Expand all</button>
+      <button type="button">Collapse all</button>
+      <span class="hint">click a row to drill down: Algo &rarr; Int / Pos+Int &rarr; servers</span>
+    </div>
+    <table class="tbl pivot-tbl" id="{table_id}">
+      <thead><tr>
+        <th class="txt">Type</th><th class="txt">Algo</th><th class="txt">Server</th>
+        <th>Users</th><th>Orders</th><th>Total Lots</th><th>Trade Value</th>
       </tr></thead>
       <tbody>{''.join(body)}</tbody>
     </table>"""
@@ -1643,7 +1708,8 @@ def build_dor_html(report_date, deviation, tv_totals, tv_summary=None, pivot_sta
                    pivot_rows=None, user_obs=None, strikes=None, slippage=None,
                    portfolio=None, mids=None, excel_bytes=None, excel_filename=None,
                    seg_sections=None, tv_sections=None, expiry_map=None,
-                   order_rows=None, order_sections=None, dte="0DTE", charts=None):
+                   order_rows=None, order_sections=None, dte="0DTE", charts=None,
+                   tv_pivots=None):
     """Assemble the complete DOR.html document and return it as a string.
     `user_obs` (per-user observations from tradevalue.user_lot_observations)
     feeds the Algo Summary drill-down (outlier user ids); `strikes` (from
@@ -1659,6 +1725,14 @@ def build_dor_html(report_date, deviation, tv_totals, tv_summary=None, pivot_sta
     "4DTE") is the account scope the run covered and is shown in the masthead
     and the segregation note. Each section is skipped when its data is
     omitted.
+
+    `tv_pivots` ([(index_label, pivot), ...], same shape as `tv_totals` —
+    `pivot` is tradevalue.trade_value_pivot()'s output) adds an Algo ->
+    Int / Pos+Int -> Server drill-down right under the per-index KPI cards:
+    the SAME four metrics (Users, Orders, Total Lots, Trade Value), nested
+    three levels instead of pooled, same click-to-expand interaction as the
+    Segregation pivot above. Omitted (None) skips it entirely, same as
+    every other optional section here.
 
     When a secondary User MTM is uploaded, pass `seg_sections`
     ([{"label", "stats", "rows"}, ...]) and `tv_sections` ([{"label",
@@ -1685,6 +1759,22 @@ def build_dor_html(report_date, deviation, tv_totals, tv_summary=None, pivot_sta
         ])
         for label, t in tv_totals
     )
+
+    # Same four metrics as the KPI cards above (Users / Orders / Total Lots /
+    # Trade Value), as an Algo -> Int / Pos+Int -> Server drill-down pivot —
+    # one per index, same click-to-expand interaction as the Segregation
+    # pivot (both share _PIVOT_SCRIPT, matched on table_id via data-target).
+    tv_pivot_map = dict(tv_pivots or [])
+    tv_breakdown_blocks = []
+    for i, (label, _) in enumerate(tv_totals):
+        pivot = tv_pivot_map.get(label)
+        if pivot is None:
+            continue
+        tv_breakdown_blocks.append(
+            f'<h3 class="pf-title">{_esc(label)} &mdash; Algo / Server Breakdown</h3>'
+            '<div class="card scroll">'
+            + _tv_pivot_table(pivot, table_id=f"tv-pivot-{i}") + "</div>")
+    tv_breakdown_html = "".join(tv_breakdown_blocks)
 
     seg_blocks = []
     for i, sec in enumerate(seg_sections):
@@ -2182,6 +2272,7 @@ def build_dor_html(report_date, deviation, tv_totals, tv_summary=None, pivot_sta
     allocation carry no flag). Click an algo row to see its outlier user ids.
   </div>
   {tv_kpis}
+  {tv_breakdown_html}
   {multi_note}
   {tv_tables_html}
   <div class="footnote">

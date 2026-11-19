@@ -57,6 +57,20 @@ SUMMARY_HEADER = ["Algo", "Type", "Total Users", "Median Lots per Cr", "Range",
 # -> 0.8 / 0.6 / 0.4 / 0.2.
 NORMALISE_BASE = Decimal(100000)
 
+# 25L / 50L / 75L in the SAME stored (x100) convention as NORMALISE_BASE
+# above: e.g. 25,00,000 real rupees / 100 = 25,000 stored. On a 1DTE/4DTE
+# report an account can be mid-way through a Positional cycle, carrying one
+# of these exact placeholder allocations that only reaches its real size on
+# the cycle's 0DTE day — judging that account's Lots per Cr against a
+# placeholder reads as a false outlier. Confirmed with the desk: on
+# 1DTE/4DTE, an account whose COMBINED allocation is EXACTLY 25L, 50L, or
+# 75L is excluded from the Lots-per-Cr judgment entirely (not counted in
+# the median/band statistics, not flagged Below/Above) — see
+# user_lot_observations. 0DTE always uses every account's real figure,
+# since it already IS the cycle's final allocation.
+TRADE_VALUE_PLACEHOLDER_ALLOCATIONS = {Decimal(25000), Decimal(50000), Decimal(75000)}
+
+
 STRIKE_ALGO_HEADER = ["Algo", "Server", "Strikes Traded"]
 STRIKE_CHAIN_HEADER = ["CE", "Strike", "PE"]
 ORDER_SUMMARY_HEADER = ["Algo", "Type", "Total Users", "Total Orders", "Executed",
@@ -1257,7 +1271,7 @@ def dedup_orders_with_report(rows, label="orderbook"):
     return list(best.values()), report
 
 
-def aggregate(rows, allocations=None, std_multiplier=None, type_map=None):
+def aggregate(rows, allocations=None, std_multiplier=None, type_map=None, dte=None):
     """Group orders by (date, server, user, segment) and attach each user's
     allocation from the summary (None when the user isn't in the summary).
     Users are grouped on their canonical id, so "4101961" and "04101961"
@@ -1266,7 +1280,12 @@ def aggregate(rows, allocations=None, std_multiplier=None, type_map=None):
     `type_map` classifies each (user key, server key) account as "Int" or
     "Pos+Int" (the segregation classification); the Lots per Cr statistics
     and outlier bands are then computed per (date, algo, type) group.
-    Without a map every account is one unlabelled group per algo."""
+    Without a map every account is one unlabelled group per algo.
+
+    `dte` ("0DTE" / "1DTE" / "4DTE") excludes 25L/50L/75L placeholder
+    allocations from the Lots-per-Cr judgment on 1DTE/4DTE — see
+    TRADE_VALUE_PLACEHOLDER_ALLOCATIONS. None (the default) leaves every
+    account judged on its real allocation."""
     allocations = allocations or {}
     type_map = type_map or {}
     type_index = _type_index(type_map)
@@ -1322,7 +1341,7 @@ def aggregate(rows, allocations=None, std_multiplier=None, type_map=None):
     # date DESC, then server, user_id, segment ASC
     out.sort(key=lambda r: (r["server"], r["user_id"], r["segment"]))
     out.sort(key=lambda r: r["trade_date"] or date.min, reverse=True)
-    return _attach_lot_metrics(out, std_multiplier)
+    return _attach_lot_metrics(out, std_multiplier, dte)
 
 
 def _lots_per_cr_stats(rows, std_multiplier=None):
@@ -1346,7 +1365,7 @@ def _lots_per_cr_stats(rows, std_multiplier=None):
     return stats
 
 
-def user_lot_observations(rows, std_multiplier=None):
+def user_lot_observations(rows, std_multiplier=None, dte=None):
     """One observation per (date, algo, user): the OUTLIER UNIT IS THE USER.
 
     A report row is per (user, segment), so a user trading NIFTY and SENSEX
@@ -1361,7 +1380,14 @@ def user_lot_observations(rows, std_multiplier=None):
     fractional normalise (80,000 -> 0.8, …, 20,000 -> 0.2). Users with no
     usable allocation carry no metric and a blank flag. Each observation
     carries the (date, algo) band (mean ± k·σ over the per-user lots per Cr)
-    and its outlier flag. Rows without an algo produce no observation."""
+    and its outlier flag. Rows without an algo produce no observation.
+
+    `dte`, on 1DTE/4DTE only, excludes an account from this judgment
+    entirely (no metric, no band membership, no outlier flag — same as a
+    missing allocation) when its COMBINED total allocation (across every
+    server they trade this algo on, not per server-row) is EXACTLY 25L,
+    50L, or 75L — see TRADE_VALUE_PLACEHOLDER_ALLOCATIONS. 0DTE, or `dte`
+    left as None, always judges every account on its real allocation."""
     obs_map = {}
     for row in rows:
         if not row["algo"]:
@@ -1392,7 +1418,13 @@ def user_lot_observations(rows, std_multiplier=None):
         alloc_by_server = o.pop("_alloc_by_server")
         allocation = sum(alloc_by_server.values(), Decimal("0")) if alloc_by_server else None
         o["allocation"] = allocation
-        o["normalise"] = (allocation / NORMALISE_BASE) if allocation else None
+        # placeholder-allocation accounts (25L/50L/75L combined, 1DTE/4DTE
+        # only) are excluded from the judgment below the same way a missing
+        # allocation already is — no normalise/lots_per_cr computed for them,
+        # so they can't enter the median/band stats or get an outlier flag.
+        excluded = (dte in ("1DTE", "4DTE")
+                   and allocation in TRADE_VALUE_PLACEHOLDER_ALLOCATIONS)
+        o["normalise"] = (allocation / NORMALISE_BASE) if allocation and not excluded else None
         o["lots_per_cr"] = (o["lots"] / o["normalise"]) if o["normalise"] else None
         o["server"] = " / ".join(s for s in o.pop("_servers") if s)
 
@@ -1413,19 +1445,26 @@ def user_lot_observations(rows, std_multiplier=None):
     return out
 
 
-def _attach_lot_metrics(rows, std_multiplier=None):
+def _attach_lot_metrics(rows, std_multiplier=None, dte=None):
     """Add Normalise (allocation / 1,00,000) and Lots per Cr (that ROW's lots
     ÷ normalise — it documents the row), then judge outliers PER USER
     (combined lots ÷ combined normalise, see user_lot_observations) and
     stamp the user's flag on each of their rows. Rows with no allocation or
-    no algo can't be judged and stay blank."""
+    no algo can't be judged and stay blank.
+
+    `dte` is passed only to the per-user judgment below, never to this row's
+    own Normalise/Lots per Cr: the 25L/50L/75L placeholder exclusion
+    (TRADE_VALUE_PLACEHOLDER_ALLOCATIONS) is a judgment-only adjustment, so
+    a row's own figures here always reflect the account's REAL allocation,
+    exactly as before — only the outlier VERDICT (Below/In/Above, blank for
+    an excluded account) can change on 1DTE/4DTE."""
     for row in rows:
         allocation = row["allocation"]
         row["normalise"] = (allocation / NORMALISE_BASE) if allocation else None
         row["lots_per_cr"] = (row["lots"] / row["normalise"]) if row["normalise"] else None
 
     flags = {(o["trade_date"], o["algo"], o["user_type"], o["user_key"]): o["outlier"]
-             for o in user_lot_observations(rows, std_multiplier)}
+             for o in user_lot_observations(rows, std_multiplier, dte)}
     for row in rows:
         row["outlier"] = flags.get(
             (row["trade_date"], row["algo"], row.get("user_type", ""),
@@ -1433,7 +1472,7 @@ def _attach_lot_metrics(rows, std_multiplier=None):
     return rows
 
 
-def split_rows_by_segment(rows, std_multiplier=None):
+def split_rows_by_segment(rows, std_multiplier=None, dte=None):
     """{index: rows} — the report rows grouped per index (NIFTY / BANKNIFTY /
     SENSEX, whichever the orderbook holds), each group's outlier bands
     RE-JUDGED within that index. The split is in place: `rows` keeps the
@@ -1447,12 +1486,17 @@ def split_rows_by_segment(rows, std_multiplier=None):
     group. NOTE the trade-off: a user trading two indexes now appears in
     both tables, and in each their lots per Cr is that index's lots over
     their WHOLE allocation — a partial-exposure figure, not the combined
-    one. multi_index_users() reports how many users that affects."""
+    one. multi_index_users() reports how many users that affects.
+
+    `dte` is passed straight through to _attach_lot_metrics() for each
+    index's re-judgment, so the 25L/50L/75L placeholder exclusion (on
+    1DTE/4DTE) applies per-index exactly like it applies to the pooled
+    aggregate() call."""
     groups = {}
     for row in rows:
         groups.setdefault(row["segment"], []).append(row)
     for part in groups.values():
-        _attach_lot_metrics(part, std_multiplier)
+        _attach_lot_metrics(part, std_multiplier, dte)
     return dict(sorted(groups.items()))
 
 
@@ -1488,16 +1532,19 @@ def format_row(row):
     ]
 
 
-def algo_summary(rows, std_multiplier=None):
+def algo_summary(rows, std_multiplier=None, dte=None):
     """Per (date, algo) outlier summary, ALL columns in users: "Total Users"
     (distinct users of the algo), the per-USER lots per Cr statistics (median,
     median +/- k*MAD range — see user_lot_observations), and how many USERS
     fall below / in / above the band, so Below + In + Above = Total Users
-    (users with no usable allocation carry no lots per Cr and are the only
-    ones that can fall outside the three flag columns). Pass the SAME
-    std_multiplier that was given to aggregate() so the band shown matches
-    the flags on the rows."""
-    observations = user_lot_observations(rows, std_multiplier)
+    (users with no usable allocation, or on 1DTE/4DTE a 25L/50L/75L
+    placeholder allocation, carry no lots per Cr and are the only ones that
+    can fall outside the three flag columns). Pass the SAME std_multiplier
+    AND dte that were given to aggregate() so the band and median shown
+    match the flags on the rows (the placeholder exclusion on 1DTE/4DTE
+    changes which accounts are judged, so it must change the band they are
+    judged against too)."""
+    observations = user_lot_observations(rows, std_multiplier, dte)
     stats = _lots_per_cr_stats(observations, std_multiplier)
     counts = {}
     for o in observations:
@@ -2085,11 +2132,15 @@ def _excel_report_row(row):
     ]
 
 
-def add_report_sheets(workbook, rows, std_multiplier=None, summary_groups=None):
+def add_report_sheets(workbook, rows, std_multiplier=None, summary_groups=None, dte=None):
     """Append the "tradevalue" and "summary" sheets to an existing openpyxl
     workbook (used to combine this report with other reports in one file).
     `summary_groups` ([(sheet title, rows), ...]) writes one summary sheet
-    per group — used when a secondary User MTM splits the outlier bands."""
+    per group — used when a secondary User MTM splits the outlier bands.
+    `dte` is passed through to algo_summary() so the Excel "summary" sheet's
+    median/band match the "tradevalue" sheet's own outlier flags (on
+    1DTE/4DTE, accounts on a 25L/50L/75L placeholder allocation are excluded
+    from both — see user_lot_observations)."""
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
 
@@ -2103,7 +2154,7 @@ def add_report_sheets(workbook, rows, std_multiplier=None, summary_groups=None):
     for title, group_rows in summary_groups or [("summary", rows)]:
         summary_sheet = workbook.create_sheet(title)
         summary_sheet.append(SUMMARY_HEADER)
-        for srow in algo_summary(group_rows, std_multiplier):
+        for srow in algo_summary(group_rows, std_multiplier, dte):
             has_stats = srow["median_lots_per_cr"] is not None
             summary_sheet.append([
                 srow["algo"],
@@ -2161,6 +2212,76 @@ def report_totals(rows):
         "lots": sum((r["lots"] for r in rows), Decimal("0")),
         "trade_value": sum((r["trade_value"] for r in rows), Decimal("0")),
     }
+
+
+_TV_TYPE_ORDER = {"Int": 0, "Pos+Int": 1}
+
+
+def _tv_totals(leaf_dicts):
+    """report_totals()'s same four metrics (Users, Orders, Total Lots,
+    Trade Value), reduced from a list of already-grouped leaf buckets
+    instead of raw rows — the shared reduction used at every level of
+    trade_value_pivot() below, so an algo's total and a type's subtotal are
+    computed the exact same way as a server's own detail row, just over a
+    wider set of leaves."""
+    return {
+        "users": len(set().union(*(d["user_ids"] for d in leaf_dicts)) if leaf_dicts else set()),
+        "orders": sum(d["orders"] for d in leaf_dicts),
+        "lots": sum((d["lots"] for d in leaf_dicts), Decimal("0")),
+        "trade_value": sum((d["trade_value"] for d in leaf_dicts), Decimal("0")),
+    }
+
+
+def trade_value_pivot(rows):
+    """Algo -> Int / Pos+Int -> Server, three-level drill-down of the SAME
+    four metrics as the per-index KPI cards (Users, Orders, Total Lots,
+    Trade Value) — same shape/interaction as the Segregation pivot
+    (dor.py's _pivot_table / _tv_pivot_table), just these metrics instead
+    of MaxLoss/Allocation/MTM.
+
+    Returns a list of
+        {"algo", "users", "orders", "lots", "trade_value", "server_count",
+         "types": [{"user_type", "users", "orders", "lots", "trade_value",
+                    "server_count",
+                    "servers": [{"server", "users", "orders", "lots",
+                                 "trade_value"}, ...]}, ...]}
+    one entry per algo, numeric algos first in numeric order then text,
+    blank (unmatched) last; "Int" before "Pos+Int" within an algo, any
+    other/blank type after those two, alphabetically."""
+    buckets = {}  # algo -> type -> server -> leaf dict
+    for r in rows:
+        algo = r["algo"] or ""
+        utype = r.get("user_type") or ""
+        server = r["server"]
+        leaf = (buckets.setdefault(algo, {}).setdefault(utype, {})
+                .setdefault(server, {"user_ids": set(), "orders": 0,
+                                     "lots": Decimal("0"), "trade_value": Decimal("0")}))
+        if r["user_id"]:
+            leaf["user_ids"].add(r["user_id"])
+        leaf["orders"] += r["order_count"]
+        leaf["lots"] += r["lots"]
+        leaf["trade_value"] += r["trade_value"]
+
+    out = []
+    for algo in sorted(buckets, key=lambda a: (
+            (2, "") if a == "" else (0, int(a)) if str(a).isdigit() else (1, str(a)))):
+        types_map = buckets[algo]
+        type_rows = []
+        for utype in sorted(types_map, key=lambda t: (_TV_TYPE_ORDER.get(t, 2), t)):
+            servers_map = types_map[utype]
+            server_rows = [
+                {"server": server, **{k: v for k, v in _tv_totals([leaf]).items()}}
+                for server, leaf in sorted(servers_map.items())
+            ]
+            type_totals = _tv_totals(list(servers_map.values()))
+            type_rows.append({"user_type": utype, **type_totals,
+                              "server_count": len(server_rows), "servers": server_rows})
+        algo_leaves = [leaf for t in types_map.values() for leaf in t.values()]
+        algo_totals = _tv_totals(algo_leaves)
+        algo_servers = {server for t in types_map.values() for server in t}
+        out.append({"algo": algo, **algo_totals, "server_count": len(algo_servers),
+                    "types": type_rows})
+    return out
 
 
 def build_report(orderbook_source, summary_source, orderbook_name=None, summary_name=None):

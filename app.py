@@ -71,6 +71,7 @@ from tradevalue import (
     read_allocations,
     read_orderbook,
     report_totals,
+    trade_value_pivot,
     multi_index_users,
     split_rows_by_segment,
     strike_chain,
@@ -892,11 +893,11 @@ def _process_all(ob_bytes, ob_name, mtm_bytes, mtm_name, mtm2_bytes, mtm2_name,
                 bands[name] = fallback[name]
 
     deduped, ob_dup = dedup_orders_with_report(orders, "orderbook")
-    tv_rows = aggregate(deduped, allocations, multiplier, type_map)
+    tv_rows = aggregate(deduped, allocations, multiplier, type_map, dte=dte_value)
     # Trade Value and Orders are reported PER INDEX — lot sizes (and so lots
     # per Cr) differ per index, and one pooled median would belong to none of
     # them. Each index's outlier bands are computed within that index.
-    tv_by_segment = split_rows_by_segment(tv_rows, multiplier)
+    tv_by_segment = split_rows_by_segment(tv_rows, multiplier, dte=dte_value)
     multi_count, multi_map = multi_index_users(tv_rows)
     strikes = strike_report(deduped, allocations, bands)
     # the orders summary splits per MTM exactly like the trade value tables —
@@ -1529,6 +1530,11 @@ matched = len({r["user_id"] for r in tv_rows if r["allocation"] is not None})
 # index instead of once over everything.
 _tv_index_order = [i for i in ("NIFTY", "SENSEX", "BANKNIFTY") if i in tv_by_segment]
 tv_index_totals = [(idx, report_totals(tv_by_segment[idx])) for idx in _tv_index_order]
+# Same per-index rows as tv_index_totals above, as an Algo -> Int / Pos+Int
+# -> Server drill-down instead of pooled — feeds the DOR.html Trade Value
+# section's Algo / Server breakdown pivot (dor.py's build_dor_html
+# tv_pivots param).
+tv_pivots = [(idx, trade_value_pivot(tv_by_segment[idx])) for idx in _tv_index_order]
 for idx, idx_totals in tv_index_totals:
     st.caption(f"**{idx}**")
     c1, c2, c3, c4 = st.columns(4)
@@ -1570,8 +1576,8 @@ if _multi_count and len(tv_view_groups) > 1:
 tv_dor_sections = []
 for gi, (group_label, group_rows) in enumerate(tv_view_groups):
     st.subheader("Algo Summary" + (f" — {group_label}" if group_label else ""))
-    summary_rows = algo_summary(group_rows, used_multiplier)
-    user_obs = user_lot_observations(group_rows, used_multiplier)
+    summary_rows = algo_summary(group_rows, used_multiplier, dte=_used_dte)
+    user_obs = user_lot_observations(group_rows, used_multiplier, dte=_used_dte)
     # mark the users whose ratio here is a partial exposure, and of what
     for _o in user_obs:
         _others = [i for i in _multi_map.get(_o["user_id"], []) if i != group_label]
@@ -2208,7 +2214,8 @@ workbook.remove(workbook.active)
 add_report_sheets(workbook, tv_rows, used_multiplier,
                   summary_groups=([(f"summary {idx}"[:31], rows)
                                    for idx, rows in tv_by_segment.items()]
-                                  or None))
+                                  or None),
+                  dte=_used_dte)
 # Verification table for the per-index KPI cards above — same report_totals()
 # figures, Index as its own column so they can be checked against the
 # "tradevalue" sheet's own Segment column without re-pivoting by hand.
@@ -2252,6 +2259,7 @@ dor_html = build_dor_html(
     report_date=report_date or "—",
     deviation=float(used_deviation),
     tv_totals=tv_index_totals,
+    tv_pivots=tv_pivots,
     seg_sections=seg_dor_sections,
     tv_sections=tv_dor_sections,
     strikes=strikes,

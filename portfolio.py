@@ -22,16 +22,23 @@ from collections import Counter
 
 import pandas as pd
 
-from tradevalue import (INDIAN_XLSX_FMT, _pick_allocation, _server_key,
-                        _user_key, duplicate_report)
+from tradevalue import (INDIAN_XLSX_FMT, _classify_symbol, _order_real_qty,
+                        _pick_allocation, _server_key, _user_key,
+                        current_scope_segments, duplicate_report)
 
 logger = logging.getLogger(__name__)
 
+# Symbol lives here (not in MLOB_KEY_EXTRA_COLS below) because portfolio_
+# groups() needs it for more than the uniqueness key now: on an MCX run,
+# Filled Quantity is the LOT COUNT, not the real underlying quantity (same
+# convention as the orderbook — see tradevalue._order_real_qty), and
+# recovering the real quantity needs each row's own commodity (GOLDM's lot
+# size is not SILVER's), which only Symbol says.
 MLOB_COLS = ["User ID", "Portfolio Name", "Transaction", "Avg Price",
-             "Filled Quantity", "Status", "Server"]
+             "Filled Quantity", "Status", "Server", "Symbol"]
 
 # Columns read ONLY to build the uniqueness key below.
-MLOB_KEY_EXTRA_COLS = ["Date", "Order ID", "Symbol"]
+MLOB_KEY_EXTRA_COLS = ["Date", "Order ID"]
 
 # The MLOB's uniqueness key. It is NOT the orderbook's key: a multileg Order ID
 # is reused across legs and portfolios — in the 05-08-2026 file 4,504 order ids
@@ -81,6 +88,19 @@ def read_mlob(source, name=None, keep_key_cols=False):
             df = df.drop_duplicates(subset=MLOB_KEY_COLS, keep="first")
 
     df = df[df["Status"].astype(str).str.strip().str.upper() == "COMPLETE"].copy()
+    # Scope to the CURRENT report (tradevalue.set_report_scope) the same way
+    # read_orderbook() scopes the orderbook — the MLOB has no Exchange
+    # column, so this classifies on Symbol instead. The same export can carry
+    # NSE-NFO/BSE-BFO legs alongside MCX ones (or vice versa); without this,
+    # an MCX run's Portfolio Analysis would include equity legs' PnL (or an
+    # equity run would include MCX legs'), neither of which belongs in it.
+    if "Symbol" in df.columns:
+        wanted = set(current_scope_segments())
+        df = df[df["Symbol"].map(lambda s: _classify_symbol(s) in wanted)]
+    else:
+        logger.warning("MLOB has no Symbol column — cannot scope rows to the "
+                       "current report (Stocks vs MCX); every COMPLETE row "
+                       "is kept, same as before this check existed")
     keep = MLOB_COLS + (MLOB_KEY_EXTRA_COLS if keep_key_cols else [])
     return df[[c for c in keep if c in df.columns]], report
 
@@ -94,8 +114,22 @@ def portfolio_groups(mlob_df, allocations=None):
     df = mlob_df.rename(columns={
         "User ID": "user", "Server": "server", "Portfolio Name": "portfolio",
     })
-    value = (pd.to_numeric(df["Avg Price"], errors="coerce").fillna(0)
-             * pd.to_numeric(df["Filled Quantity"], errors="coerce").fillna(0))
+    filled_qty = pd.to_numeric(df["Filled Quantity"], errors="coerce").fillna(0)
+    if "Symbol" in df.columns:
+        # Real underlying quantity, not the raw Filled Quantity field — on an
+        # MCX run that field is the LOT COUNT, same convention as the
+        # orderbook (see tradevalue._order_real_qty's docstring), and Avg
+        # Price here is a per-UNIT premium just like there. Per-row, not a
+        # single scope-wide multiplier: a QS portfolio can leg across more
+        # than one MCX commodity, each with its own lot size.
+        segments = df["Symbol"].map(_classify_symbol)
+        real_qty = pd.Series(
+            [float(_order_real_qty(q, seg, None))
+             for q, seg in zip(filled_qty, segments)],
+            index=df.index)
+    else:
+        real_qty = filled_qty
+    value = pd.to_numeric(df["Avg Price"], errors="coerce").fillna(0) * real_qty
     tx = df["Transaction"].astype(str).str.strip().str.upper()
     df = df.assign(
         user=df["user"].astype(str).str.strip(),

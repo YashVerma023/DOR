@@ -14,7 +14,8 @@ from __future__ import annotations
 import csv
 import io
 
-INDEXES = ("NIFTY", "SENSEX", "BANKNIFTY")
+INDEXES = ("NIFTY", "SENSEX", "BANKNIFTY",
+          "CRUDEOIL", "GOLD", "GOLDM", "NATURALGAS", "SILVER", "SILVERM")
 
 
 def read_index_sheets(workbook_bytes: bytes) -> dict[str, list]:

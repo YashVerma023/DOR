@@ -30,6 +30,7 @@ from openpyxl import Workbook
 import index_io
 import marketdata
 import summary as seg
+import tradevalue as tv
 from dor import build_dor_html
 from portfolio import (
     DEFAULT_PORTFOLIO_PATTERN,
@@ -161,9 +162,11 @@ def _write_premium_workbook(results, buf):
 
     book = Workbook()
     book.remove(book.active)
-    for index in ("NIFTY", "SENSEX", "BANKNIFTY"):
-        if index not in results:
-            continue
+    # Iterates the RESULTS' own keys (whichever indexes were actually
+    # attempted), not a hardcoded NIFTY/SENSEX/BANKNIFTY tuple — this same
+    # function now also writes MCX commodity sheets (CRUDEOIL/GOLD/GOLDM/
+    # NATURALGAS/SILVER/SILVERM) when the report scope is MCX.
+    for index in results:
         rows, reason = results[index]
         sheet = book.create_sheet(index.lower())
         sheet.append(["time", "Premium"])
@@ -211,6 +214,23 @@ def _split_premium_workbook(workbook_bytes):
                                 f"{index} premium (from uploaded workbook).csv")
     return files, by_index
 
+
+# ---------------------------------------------------------------------------
+# Report scope — Stocks (NIFTY/SENSEX/BANKNIFTY, NFO/BFO orders, 09:15-15:40
+# session) vs MCX (CRUDEOIL/GOLD/GOLDM/NATURALGAS/SILVER/SILVERM, MCX-exchange
+# orders only, 15:30-23:55 session). Everything downstream — orderbook/MLOB
+# exchange & symbol filtering, lot sizes, out-of-market window, which index
+# cards get built — follows this one switch (tradevalue.set_report_scope()).
+# ---------------------------------------------------------------------------
+report_scope = st.sidebar.radio(
+    "Report scope", ("Stocks", "MCX"),
+    help="**Stocks** — NIFTY/SENSEX/BANKNIFTY. Orderbook/MLOB rows are scoped "
+         "to NFO/BFO exchange orders; market session 09:15–15:40.\n\n"
+         "**MCX** — CRUDEOIL/GOLD/GOLDM/NATURALGAS/SILVER/SILVERM. Orderbook/"
+         "MLOB rows are scoped to MCX-exchange orders only (NFO/BFO rows in "
+         "the same uploaded files are dropped); market session 15:30–23:55 "
+         "(same day, through 11:55 PM).",
+).upper()
 
 # ---------------------------------------------------------------------------
 # DTE — decides which All User accounts are in scope for the report
@@ -273,12 +293,22 @@ st.sidebar.caption(
 # all three (NIFTY, SENSEX, BANKNIFTY) have a Grafana instance configured —
 # flip one off here if its instance is down, rather than eating the guaranteed
 # "no instance is running it" error every run.
+# Which symbol universe the fetch controls below offer — Stocks' 3 indexes
+# or MCX's 6 commodities — follows the Report scope radio above. Read as
+# plain tuples/dicts here (not tv.current_scope_segments()): that reads the
+# tradevalue module's mutable switch, which set_report_scope() only sets
+# inside _process_all() on a Process click — nothing has run it yet this
+# far up the page, so the scope the user just picked in the sidebar is what
+# must drive these widgets, not whatever an earlier run last set.
+_fetch_symbols = marketdata.INDEX_SYMBOLS if report_scope == "STOCKS" else marketdata.MCX_SYMBOLS
+_fetch_abbr = marketdata.INDEX_ABBR if report_scope == "STOCKS" else marketdata.MCX_ABBR
+
 fetch_enabled = {}
 if AUTOMATED:
     st.sidebar.caption("Fetch premium for:")
-    for _idx in marketdata.INDEX_SYMBOLS:
+    for _idx in _fetch_symbols:
         fetch_enabled[_idx] = st.sidebar.checkbox(
-            marketdata.INDEX_ABBR.get(_idx, _idx), value=True,
+            _fetch_abbr.get(_idx, _idx), value=True,
             key=f"fetch_on_{_idx}",
             help=f"When on, {_idx} premium is fetched from Grafana if the "
                  f"report charts it. When off, {_idx} gets no premium "
@@ -377,29 +407,69 @@ if AUTOMATED:
     st.caption("**ATM premium** — fetched from Grafana, per index, for the "
                "**Fetch date** set in the sidebar. Switch **Data source** to "
                "**Manual** there to upload the files instead.")
-    _prem_indexes = [i for i in marketdata.INDEX_SYMBOLS if fetch_enabled.get(i, True)]
+    # Carry forward whatever this SAME date already succeeded on, across
+    # repeated presses of the button below — a different date means a fresh
+    # start, since none of that data applies here.
+    _prem_prev_results = (st.session_state.get("premium_fetch_results") or {}
+                          if st.session_state.get("premium_fetch_date") == fetch_date.isoformat()
+                          else {})
+    _prem_already_ok = {idx for idx, (rows, _why) in _prem_prev_results.items() if rows}
+    _prem_force_refetch = False
+    if _prem_already_ok:
+        _prem_force_refetch = st.checkbox(
+            f"Re-fetch {', '.join(sorted(_prem_already_ok))} too (already have data)",
+            key="force_refetch_premium",
+            help="Off by default: a later run only (re)tries whichever index "
+                 "is still missing, instead of re-pulling everyone every "
+                 "time — fewer Grafana calls, and a transient failure on one "
+                 "index can no longer cost you an already-good one. Turn "
+                 "this on only if you specifically want a fresher pull for "
+                 "an index that already succeeded.",
+        )
+    # Only ever attempt an index that's enabled AND (still missing OR the
+    # re-fetch override above is on) — this is what actually shrinks a
+    # multi-index retry down to just the index(es) that failed last time.
+    _prem_indexes = [i for i in _fetch_symbols
+                     if fetch_enabled.get(i, True)
+                     and (_prem_force_refetch or i not in _prem_already_ok)]
     _pb1, _pb2 = st.columns([1, 3])
     with _pb1:
         _run_premium = st.button("Fetch index premium now", key="run_premium_fetch",
                                  disabled=not _prem_indexes)
     with _pb2:
+        _prem_skip_note = (f" ({', '.join(sorted(_prem_already_ok))} already "
+                           "fetched, skipped)") if (_prem_already_ok and not _prem_force_refetch) else ""
         st.caption(
             (f"Pulls Synthetic Premium for {', '.join(_prem_indexes)} from "
              "Grafana — MegaServe's own live dashboard, so a failure here "
              "names a specific, checkable cause (no instance currently "
              "running that index, the host unreachable, a non-trading day) "
-             "rather than a generic timeout.")
+             f"rather than a generic timeout.{_prem_skip_note}")
             if _prem_indexes else
-            "No index selected above (the same per-index toggles as the "
-            "volume fetch) — nothing to run."
+            (f"All of {', '.join(sorted(_prem_already_ok))} already have "
+             f"premium data for {fetch_date:%d-%b-%Y} — nothing left to fetch."
+             if _prem_already_ok else
+             "No index selected above (the same per-index toggles as the "
+             "volume fetch) — nothing to run.")
         )
     if _run_premium and _prem_indexes:
         import premium_fetcher
+        # MCX's own dedicated, pinned dashboards (grafana_credentials.json's
+        # "mcx_instances") — see premium_fetcher.fetch()'s group= docstring.
+        # Window 00:00-23:55, not the 15:30 order-session start: confirmed
+        # live 27-11-2026 that Grafana's own Synthetic Premium data for MCX
+        # actually starts around 09:25 (well before the 15:30 the report's
+        # order-in/out-of-market window uses) — asking from 00:00 just
+        # returns whatever is really there instead of silently truncating it.
+        _prem_group = "instances" if report_scope == "STOCKS" else "mcx_instances"
+        _prem_window = ({} if report_scope == "STOCKS"
+                        else {"start_at": "00:00", "end_at": "23:55"})
         with st.spinner(f"Fetching premium for {', '.join(_prem_indexes)}…"):
-            _prem_results = {}
+            _prem_results = dict(_prem_prev_results)
             for _idx in _prem_indexes:
                 try:
-                    _rows = premium_fetcher.fetch(_idx, fetch_date)
+                    _rows = premium_fetcher.fetch(_idx, fetch_date,
+                                                  group=_prem_group, **_prem_window)
                     _reason = None if _rows else (
                         f"Grafana returned no premium for {_idx} on "
                         f"{fetch_date:%d-%b-%Y} — confirmed the underlying "
@@ -414,13 +484,19 @@ if AUTOMATED:
                     _rows, _reason = [], (str(exc).strip() or "Grafana fetch failed")
                 except Exception as exc:
                     _rows, _reason = [], f"{type(exc).__name__}: {exc}"
+                # a forced re-fetch that comes back empty must not throw away
+                # an already-good previous result for this SAME index — only
+                # a fresh SUCCESS, or a first-ever attempt, overwrites it.
+                _old_rows, _old_reason = _prem_prev_results.get(_idx, (None, None))
+                if not _rows and _old_rows:
+                    _rows, _reason = _old_rows, _old_reason
                 _prem_results[_idx] = (_rows, _reason)
             st.session_state["premium_fetch_results"] = _prem_results
             st.session_state["premium_fetch_date"] = fetch_date.isoformat()
             _prem_buf = io.BytesIO()
             _write_premium_workbook(_prem_results, _prem_buf)
             st.session_state["premium_workbook_bytes"] = _prem_buf.getvalue()
-        _prem_failed = {idx: why for idx, (rows, why) in _prem_results.items() if why}
+        _prem_failed = {idx: why for idx, (rows, why) in _prem_results.items() if why and not rows}
         if _prem_failed:
             st.warning("Fetched with issues: " + "; ".join(
                 f"{idx} — {why}" for idx, why in _prem_failed.items()))
@@ -428,8 +504,16 @@ if AUTOMATED:
             st.success(f"Fetched premium for {', '.join(_prem_indexes)}.")
         try:
             import db_writer
+            # only pass indexes that actually came back with data — an
+            # index missing from this dict is left completely untouched by
+            # save_index_premium, so a transient failure (Grafana instance
+            # unreachable, rotated off this index, etc.) never wipes out a
+            # PREVIOUS run's good data for that index/date. Across repeated
+            # runs this lets each index's data "stick" the first time it
+            # succeeds, rather than getting wiped the next time a different
+            # index happens to fail.
             db_writer.save_index_premium(
-                fetch_date, {idx: rows for idx, (rows, _why) in _prem_results.items()})
+                fetch_date, {idx: rows for idx, (rows, _why) in _prem_results.items() if rows})
         except ImportError:
             pass
         except Exception as exc:
@@ -485,18 +569,44 @@ if AUTOMATED and _volume_fetcher_mod is not None:
     st.caption("**Index option volume** (optional) — adds the market-volume "
                "line to the chart's volume panel, on the same scale as MS "
                "volume. Also resolves each index's nearest expiry below.")
-    _vol_indexes = [i for i in marketdata.INDEX_SYMBOLS if fetch_enabled.get(i, True)]
+    # Same carry-forward-on-the-same-date logic as the premium fetch above —
+    # a 90s-per-index walk against Fyers' rate limit is exactly where
+    # re-pulling an index that already succeeded costs the most, so a retry
+    # here should only ever chase the index(es) that actually failed.
+    _vol_prev_results = (st.session_state.get("volume_fetch_results") or {}
+                         if st.session_state.get("volume_fetch_date") == fetch_date.isoformat()
+                         else {})
+    _vol_already_ok = {idx for idx, r in _vol_prev_results.items() if r and r[0]}
+    _vol_force_refetch = False
+    if _vol_already_ok:
+        _vol_force_refetch = st.checkbox(
+            f"Re-fetch {', '.join(sorted(_vol_already_ok))} too (already have data)",
+            key="force_refetch_volume",
+            help="Off by default: a later run only (re)walks whichever "
+                 "index is still missing, instead of re-paying the ~90s "
+                 "Fyers walk for everyone every time. Turn this on only if "
+                 "you specifically want a fresher pull for an index that "
+                 "already succeeded.",
+        )
+    _vol_indexes = [i for i in _fetch_symbols
+                    if fetch_enabled.get(i, True)
+                    and (_vol_force_refetch or i not in _vol_already_ok)]
     _vb1, _vb2 = st.columns([1, 3])
     with _vb1:
         _run_volume = st.button("Fetch index volume now", key="run_volume_fetch",
                                 disabled=not _vol_indexes)
     with _vb2:
+        _vol_skip_note = (f" ({', '.join(sorted(_vol_already_ok))} already "
+                          "fetched, skipped)") if (_vol_already_ok and not _vol_force_refetch) else ""
         st.caption(
             (f"Walks the full option chain for {', '.join(_vol_indexes)} — "
-             "roughly 90s per index, paced to Fyers' rate limit.")
+             f"roughly 90s per index, paced to Fyers' rate limit.{_vol_skip_note}")
             if _vol_indexes else
-            "No index selected above (the same per-index toggles as the "
-            "premium fetch) — nothing to run."
+            (f"All of {', '.join(sorted(_vol_already_ok))} already have "
+             f"volume data for {fetch_date:%d-%b-%Y} — nothing left to fetch."
+             if _vol_already_ok else
+             "No index selected above (the same per-index toggles as the "
+             "premium fetch) — nothing to run.")
         )
     if fetch_date != date.today():
         st.caption(
@@ -510,27 +620,41 @@ if AUTOMATED and _volume_fetcher_mod is not None:
         with st.spinner(f"Fetching option volume for {', '.join(_vol_indexes)} "
                         "— this can take a few minutes…"):
             try:
-                _vol_results = _volume_fetcher_mod.fetch(fetch_date, _vol_indexes)
+                _new_vol_results = _volume_fetcher_mod.fetch(fetch_date, _vol_indexes)
+                # merge into whatever earlier runs today already got — and a
+                # failed re-fetch must not throw away an already-good
+                # previous result for that SAME index, only a fresh success
+                # (or a first-ever attempt) overwrites it.
+                _vol_results = dict(_vol_prev_results)
+                for _idx, _r in _new_vol_results.items():
+                    _old_r = _vol_prev_results.get(_idx)
+                    if (not _r or not _r[0]) and _old_r and _old_r[0]:
+                        _r = _old_r
+                    _vol_results[_idx] = _r
                 _vol_buf = io.BytesIO()
                 _volume_fetcher_mod.write_workbook(_vol_results, _vol_buf)
+                st.session_state["volume_fetch_results"] = _vol_results
                 st.session_state["volume_workbook_bytes"] = _vol_buf.getvalue()
                 st.session_state["volume_fetch_date"] = fetch_date.isoformat()
                 st.session_state["volume_fetch_expiries"] = {
                     idx: r[2] for idx, r in _vol_results.items() if len(r) > 2 and r[2]
                 }
-                _vol_failed = {idx: r[1] for idx, r in _vol_results.items() if r[1]}
+                _vol_failed = {idx: r[1] for idx, r in _vol_results.items() if r[1] and not r[0]}
                 if _vol_failed:
                     st.warning("Fetched with issues: " + "; ".join(
                         f"{idx} — {why}" for idx, why in _vol_failed.items()))
                 else:
                     st.success(f"Fetched option volume for {', '.join(_vol_indexes)}.")
-                # saved per attempted index, points only — a failed index's
-                # empty list still clears any stale prior rows for that
-                # index/date, same reasoning as the account-level save above
+                # only pass indexes that actually came back with data — same
+                # reasoning as the premium fetch above: an index missing from
+                # this dict is left untouched by save_index_vol, so a failed
+                # fetch never wipes out a previous run's good data for that
+                # index/date, and each index's data instead "sticks" the
+                # first time a run succeeds for it.
                 try:
                     import db_writer
                     db_writer.save_index_vol(
-                        fetch_date, {idx: r[0] for idx, r in _vol_results.items()})
+                        fetch_date, {idx: r[0] for idx, r in _vol_results.items() if r[0]})
                 except ImportError:
                     pass
                 except Exception as exc:
@@ -608,6 +732,42 @@ def _index_intraday(day, index_name, _v=STATE_VERSION):
             problems.get(index_name))
 
 
+@st.cache_data(show_spinner="Fetching MCX index series from Grafana…")
+def _mcx_index_intraday(day, symbol, _v=STATE_VERSION):
+    """([[HH:MM, value], ...], reason) — one MCX commodity's day price series,
+    bucketed to one-minute closes (last value in each minute wins, the same
+    convention marketdata.premium_series() and _candles() use elsewhere).
+
+    MCX has no yfinance ticker, so there is nothing for _index_intraday()
+    above to fetch — this reads the "Index" panel on that commodity's own
+    dedicated Grafana dashboard instead (see premium_fetcher.fetch_index_
+    series), which is a continuous series at ~5-second resolution, not
+    already-bucketed 1-minute bars the way Fyers/yfinance candles are.
+
+    Window 00:00-23:55, not the 15:30 order-session start: confirmed live
+    27-11-2026 that this panel's real data starts around 09:25, well before
+    15:30 — asking from 00:00 returns whatever is actually there instead of
+    silently truncating the chart to a narrower window than the data covers."""
+    import premium_fetcher
+    try:
+        rows = premium_fetcher.fetch_index_series(
+            symbol, day, start_at="00:00", end_at="23:55")
+    except SystemExit as exc:
+        return [], (str(exc).strip() or "Grafana fetch failed")
+    except Exception as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+    if not rows:
+        return [], (f"Grafana returned no index/spot data for {symbol} on "
+                    f"{day:%d-%b-%Y} — confirmed the underlying Redis data "
+                    "goes back weeks, so this is more likely a non-trading "
+                    "day, or no \"index_panel\" configured for this symbol's "
+                    "dashboard in grafana_credentials.json.")
+    buckets = {}
+    for dt, value in rows:
+        buckets[dt.strftime("%H:%M")] = float(value)
+    return [[t, round(v, 2)] for t, v in sorted(buckets.items())], None
+
+
 class _Fetched(io.BytesIO):
     """Fetched bytes wearing the uploader's interface — `.name` + `.getvalue()`.
 
@@ -621,15 +781,25 @@ class _Fetched(io.BytesIO):
 
 
 @st.cache_data(show_spinner="Fetching premium from Grafana…")
-def _premium_bytes(index_name, day):
+def _premium_bytes(index_name, day, report_scope_value="STOCKS"):
     """(csv bytes, filename) for one index on one day.
 
     Cached so a rerun — a timeframe click, a filter — does not re-hit Grafana.
-    Bytes rather than the object, because cache_data pickles what it returns."""
+    Bytes rather than the object, because cache_data pickles what it returns.
+
+    `report_scope_value` picks MCX's own pinned dashboards and 00:00-23:55
+    fetch window over the Stocks default — an explicit argument (not read
+    off the module-level scope switch) so it is also part of this cache's
+    key, same reasoning as _process_all's report_scope_value. Window starts
+    at 00:00, not the 15:30 order-session start: confirmed live 27-11-2026
+    that Grafana's real MCX premium data starts around 09:25."""
     import premium_fetcher
 
+    _group = "instances" if report_scope_value == "STOCKS" else "mcx_instances"
+    _window = ({} if report_scope_value == "STOCKS"
+              else {"start_at": "00:00", "end_at": "23:55"})
     try:
-        rows = premium_fetcher.fetch(index_name, day)
+        rows = premium_fetcher.fetch(index_name, day, group=_group, **_window)
     except SystemExit as exc:
         # the fetcher is a CLI at heart and exits on failure; SystemExit is not
         # an Exception, so uncaught it would sail straight past every caller
@@ -658,9 +828,17 @@ def _nearest_expiry(index):
     dates, reason = marketdata.chain_expiries(index)
     return (dates[0].strftime("%d%b%y").upper() if dates else None), reason
 
+# The symbol universe these expiry inputs cover follows the Report scope
+# radio — Stocks' 3 indexes or MCX's 6 commodities — the same way the
+# premium/volume fetch controls above do. tv.STOCKS_SEGMENTS/MCX_SEGMENTS
+# (not tv.current_scope_segments()) because set_report_scope() only runs
+# inside _process_all() on a Process click — nothing has called it yet this
+# far up the page.
+_expiry_segments = tv.STOCKS_SEGMENTS if report_scope == "STOCKS" else tv.MCX_SEGMENTS
+
 _expiry_defaults, _expiry_problems = {}, {}
 if AUTOMATED and fetch_date == date.today():
-    for _idx in ("NIFTY", "SENSEX", "BANKNIFTY"):
+    for _idx in _expiry_segments:
         _val, _why = _nearest_expiry(_idx)
         if _val:
             _expiry_defaults[_idx] = _val
@@ -682,20 +860,22 @@ if AUTOMATED:
         _expiry_defaults[_idx] = _exp.strftime("%d%b%y").upper()
         _expiry_problems.pop(_idx, None)
 
-ex1, ex2, ex3 = st.columns(3)
-with ex1:
-    nifty_expiry = st.text_input("NIFTY expiry", value=_expiry_defaults.get("NIFTY", ""),
-                                 placeholder="e.g. 28JUL26",
-                                 help="The expiry of every NIFTY strike in the orderbook "
-                                      "(one expiry per index per day). Shown as the "
-                                      "chain's expiry label — strikes themselves are "
-                                      "read from the symbols.")
-with ex2:
-    sensex_expiry = st.text_input("SENSEX expiry", value=_expiry_defaults.get("SENSEX", ""),
-                                  placeholder="e.g. 23JUL26")
-with ex3:
-    banknifty_expiry = st.text_input("BANKNIFTY expiry", value=_expiry_defaults.get("BANKNIFTY", ""),
-                                     placeholder="e.g. 30JUL26")
+# One text input per segment in the current scope, 3 per row (2 rows for
+# MCX's 6) — expiry_inputs is read below instead of 3 fixed named
+# variables, so this works for either scope's segment count.
+expiry_inputs = {}
+for _row_start in range(0, len(_expiry_segments), 3):
+    _row_cols = st.columns(3)
+    for _col, _idx in zip(_row_cols, _expiry_segments[_row_start:_row_start + 3]):
+        with _col:
+            expiry_inputs[_idx] = st.text_input(
+                f"{_idx} expiry", value=_expiry_defaults.get(_idx, ""),
+                placeholder="e.g. 28JUL26", key=f"expiry_input_{_idx}",
+                help="The expiry of every "
+                     f"{_idx} strike in the orderbook (one expiry per "
+                     f"{'index' if report_scope == 'STOCKS' else 'symbol'} "
+                     "per day). Shown as the chain's expiry label — strikes "
+                     "themselves are read from the symbols.")
 if _expiry_problems:
     st.caption("⏸️ Could not auto-fetch nearest expiry for "
                + ", ".join(f"{i} ({w})" for i, w in _expiry_problems.items())
@@ -803,9 +983,16 @@ with btn_col:
 @st.cache_data(show_spinner=False)
 def _process_all(ob_bytes, ob_name, mtm_bytes, mtm_name, mtm2_bytes, mtm2_name,
                  all_user_bytes, all_user_name, dte_value, alias_bytes, alias_name,
-                 mlob_bytes, mlob_name, deviation_value, schema):
+                 mlob_bytes, mlob_name, deviation_value, schema, report_scope_value):
     # `schema` only serves as part of the cache key: when the report columns
     # change, stale cached rows from an older code version are not reused.
+    # `report_scope_value` ("STOCKS"/"MCX") is also an explicit argument (not
+    # just set as a side effect before calling) so st.cache_data's argument
+    # hash changes with it — otherwise identical file bytes uploaded under
+    # different report scopes could incorrectly return a stale cached result.
+    # Named report_scope_value, not report_scope/scope, to avoid colliding
+    # with the DTE-account `scope` local variable below.
+    tv.set_report_scope(report_scope_value)
     multiplier = Decimal(str(deviation_value))
 
     # Segregation first — its Int / Positional classification also splits the
@@ -932,6 +1119,13 @@ def _process_all(ob_bytes, ob_name, mtm_bytes, mtm_name, mtm2_bytes, mtm2_name,
         mlob_raw, _ = read_mlob(io.BytesIO(mlob_bytes), mlob_name, keep_key_cols=True)
 
     return {
+        # stored (not re-derived live from tradevalue's module-level switch
+        # at render time) because _process_all is @st.cache_data'd — on a
+        # cache hit this function body, including set_report_scope() above,
+        # does not re-run, so a later script rerun could otherwise read
+        # whichever scope a DIFFERENT, more recent Process click last set
+        "report_scope": tv.current_report_scope(),
+        "report_segments": tv.current_scope_segments(),
         "tv_rows": tv_rows,
         "tv_by_segment": tv_by_segment,
         "multi_index": (multi_count, multi_map),
@@ -1107,7 +1301,8 @@ if process_clicked:
                       # so cached results from an older build are not reused
                       + ORDER_SUMMARY_HEADER
                       + ["chain-breakdown-v1", "strike-only-v3",
-                         "user-alias-v1", STATE_VERSION]),
+                         "user-alias-v1", "mcx-scope-v1", STATE_VERSION]),
+                report_scope,
             )
         _all_algos = pd.concat(
             [result["comp"]["ALGO"]]
@@ -1525,10 +1720,16 @@ matched = len({r["user_id"] for r in tv_rows if r["allocation"] is not None})
 
 # One KPI row PER INDEX rather than one pooled row — lot sizes differ per
 # index (same reason the Algo Summary below is split per index), so a single
-# combined "Total Lots" mixes NIFTY/SENSEX/BANKNIFTY lots into one number
-# nobody can act on. Same report_totals() call as before, just once per
-# index instead of once over everything.
-_tv_index_order = [i for i in ("NIFTY", "SENSEX", "BANKNIFTY") if i in tv_by_segment]
+# combined "Total Lots" mixes NIFTY/SENSEX/BANKNIFTY (or, on an MCX run,
+# CRUDEOIL/GOLD/.../SILVERM) lots into one number nobody can act on. Same
+# report_totals() call as before, just once per index instead of once over
+# everything. dor_state["report_segments"] (set at the top of _process_all
+# via tradevalue.set_report_scope) picks the right universe for whichever
+# report scope THIS stored result used — read from the stored result rather
+# than the live tradevalue module switch, which a later Process click under
+# a different scope could have since moved on from.
+_tv_index_order = [i for i in (dor_state.get("report_segments") or ())
+                   if i in tv_by_segment]
 tv_index_totals = [(idx, report_totals(tv_by_segment[idx])) for idx in _tv_index_order]
 # Same per-index rows as tv_index_totals above, as an Algo -> Int / Pos+Int
 # -> Server drill-down instead of pooled — feeds the DOR.html Trade Value
@@ -1839,8 +2040,7 @@ segments = sorted(chain)
 # expiry per index from the inputs at the top — a pure display label (one
 # orderbook holds a single expiry per index); "NA" when not entered
 expiry_map = {}
-for idx_name, entered in (("NIFTY", nifty_expiry), ("SENSEX", sensex_expiry),
-                          ("BANKNIFTY", banknifty_expiry)):
+for idx_name, entered in expiry_inputs.items():
     entered = entered.strip().upper()
     if entered:
         expiry_map[idx_name] = entered
@@ -1857,9 +2057,19 @@ if missing_expiry:
 mids = marketdata.mids_from(_levels, _manual_mids)
 
 # ---- Intraday charts — ONE PER INDEX that traded ----
-# Normally NIFTY and SENSEX; a third appears on days BANKNIFTY is in the book.
+# Normally NIFTY and SENSEX; a third appears on days BANKNIFTY is in the book
+# (or, on an MCX run, whichever of CRUDEOIL/GOLD/GOLDM/NATURALGAS/SILVER/
+# SILVERM traded). Read dor_state["report_scope"] (set inside _process_all,
+# stored with the rest of the processed result) rather than the live Report
+# scope radio — the user may have flipped that AFTER this Process run, and
+# the chart must match what was actually processed, not what is currently
+# selected in the sidebar.
 st.header("Intraday Charts")
-_chart_choices = [s for s in marketdata.INDEX_SYMBOLS if s in segments]
+_chart_scope = dor_state.get("report_scope") or "STOCKS"
+_chart_universe = (marketdata.INDEX_SYMBOLS if _chart_scope == "STOCKS"
+                   else marketdata.MCX_SYMBOLS)
+_chart_abbr = marketdata.INDEX_ABBR if _chart_scope == "STOCKS" else marketdata.MCX_ABBR
+_chart_choices = [s for s in _chart_universe if s in segments]
 chart_payloads = []
 if not _chart_choices:
     st.info("No index traded in this orderbook, so there is nothing to chart.")
@@ -1906,7 +2116,13 @@ if _volume_source is not None and _missing_vol:
 for chart_index in _chart_choices:
     st.markdown(f"**{chart_index}**")
     chart_payload = None
-    _points, _chart_problem = _index_intraday(market_date, chart_index)
+    if _chart_scope == "STOCKS":
+        _points, _chart_problem = _index_intraday(market_date, chart_index)
+    else:
+        # MCX has no yfinance ticker — the day price series comes from that
+        # commodity's own Grafana "Index" panel instead (see
+        # _mcx_index_intraday / premium_fetcher.fetch_index_series).
+        _points, _chart_problem = _mcx_index_intraday(market_date, chart_index)
     if _chart_problem:
         st.warning(f"No intraday series for {chart_index} on "
                    f"{_market_date_text} — {_chart_problem}. The chart is "
@@ -1914,9 +2130,12 @@ for chart_index in _chart_choices:
         chart_payload = None
     elif not _points:
         st.warning(
-            f"No 1-minute bars for {chart_index} on {_market_date_text}. "
-            "Yahoo keeps 1-minute history for roughly 30 days, so an older "
-            "report date returns nothing at this granularity."
+            (f"No 1-minute bars for {chart_index} on {_market_date_text}. "
+             "Yahoo keeps 1-minute history for roughly 30 days, so an older "
+             "report date returns nothing at this granularity.")
+            if _chart_scope == "STOCKS" else
+            (f"No price series for {chart_index} on {_market_date_text} from "
+             "its Grafana Index panel.")
         )
         chart_payload = None
     else:
@@ -1927,12 +2146,8 @@ for chart_index in _chart_choices:
             "date": _market_date_text,
             # tooltip reads "Index (SX)" / "Premium" — the short forms are far
             # easier to scan at a hover point than the full index names
-            "series": [{"name": f"Index ({marketdata.INDEX_ABBR.get(chart_index, chart_index)})",
+            "series": [{"name": f"Index ({_chart_abbr.get(chart_index, chart_index)})",
                         "axis": "left", "points": _points}],
-            "shade": ["15:15", "15:40"],
-            "shade_label": "auction / extended window",
-            # axis ticks snap to these: index to the nearest 50, premium to 1
-            "axis_step": {"left": 50, "right": 1},
             # dots: lots fired per minute, split by algo and colour category
             "lots": (dor_state.get("lots_chart") or {}).get(chart_index),
             "volume": {
@@ -1940,6 +2155,17 @@ for chart_index in _chart_choices:
                 "index": _index_vol.get(chart_index) or [],
             },
         }
+        if _chart_scope == "STOCKS":
+            # the NSE/BSE closing auction window — MCX has no equivalent
+            # documented, so this is left out of an MCX chart rather than
+            # guessed at
+            chart_payload["shade"] = ["15:15", "15:40"]
+            chart_payload["shade_label"] = "auction / extended window"
+            # axis ticks snap to these: index to the nearest 50, premium to 1.
+            # Left as the renderer's own {left: 50, right: 1} default for MCX
+            # (omitted here) — a single fixed tick size would not fit every
+            # commodity's price scale (CRUDEOIL vs GOLD vs SILVER).
+            chart_payload["axis_step"] = {"left": 50, "right": 1}
         st.caption(
             f"📈 {chart_index} — {format_indian(len(_points))} one-minute bars "
             f"({_points[0][0]} → {_points[-1][0]}), bucketed to the timeframe "
@@ -1980,7 +2206,7 @@ for chart_index in _chart_choices:
                     f"{chart_index}.**\n\n{_reason}\n\n"
                     "Press the button again, or switch **Data source** to "
                     "**Manual** in the sidebar and upload the "
-                    f"{marketdata.INDEX_ABBR.get(chart_index, chart_index)} "
+                    f"{_chart_abbr.get(chart_index, chart_index)} "
                     "premium file."
                 )
     if (premium_file is None and not _premium_handled and AUTOMATED
@@ -1991,7 +2217,8 @@ for chart_index in _chart_choices:
     if (premium_file is None and not _premium_handled and AUTOMATED
             and chart_payload is not None and fetch_enabled.get(chart_index, True)):
         try:
-            _bytes, _name = _premium_bytes(chart_index, market_date)
+            _bytes, _name = _premium_bytes(chart_index, market_date,
+                                           report_scope_value=_chart_scope)
             premium_file = _Fetched(_bytes, _name)
             st.caption(f"🔗 Premium fetched from Grafana — `{_name}`.")
         except Exception as exc:
@@ -2004,7 +2231,7 @@ for chart_index in _chart_choices:
                 f"**Grafana premium fetch failed for {chart_index}.**\n\n"
                 f"{exc}\n\n"
                 "Switch **Data source** to **Manual** in the sidebar and upload "
-                f"the {marketdata.INDEX_ABBR.get(chart_index, chart_index)} "
+                f"the {_chart_abbr.get(chart_index, chart_index)} "
                 "premium file."
             )
     if premium_file is None and not AUTOMATED and chart_payload is not None:

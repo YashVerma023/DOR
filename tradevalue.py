@@ -6,14 +6,20 @@ Reads a compiled orderbook (CSV/Excel) plus the compiled user MTM summary
 summary sheet (matched on user id).
 
 Rules (same as the original report):
-  - only F&O rows count: Exchange must be BFO or NFO (drops NSE/BSE/MCX cash
-    rows like NIFTYBEES-EQ, whose quantities aren't lot multiples);
+  - only F&O rows count, for whichever report scope is CURRENTLY selected —
+    see set_report_scope(): Exchange must be BFO or NFO for a Stocks run
+    (drops NSE/BSE cash rows like NIFTYBEES-EQ, whose quantities aren't lot
+    multiples), or MCX for an MCX run (drops the NFO/BFO rows instead — the
+    same orderbook/MLOB export can carry both kinds of rows mixed together);
   - only COMPLETE orders count;
   - duplicate orders are dropped on (user_id, date, order_id, exchg_order_id),
     keeping the first occurrence (lowest SNO);
-  - symbols are classified into NIFTY / BANKNIFTY / SENSEX segments
-    (anything else is ignored);
-  - lots = abs(quantity) / lot size, using the date-based lot-size history;
+  - symbols are classified into NIFTY / BANKNIFTY / SENSEX segments for a
+    Stocks run, or CRUDEOIL / GOLD / GOLDM / NATURALGAS / SILVER / SILVERM
+    for an MCX run (anything else is ignored);
+  - lots = abs(quantity) / lot size, using the date-based lot-size history
+    (a static lot size per the desk's own broker/exchange quantity
+    convention for MCX — see _LOT_SIZE_BY_SEGMENT);
   - trade value = sum(avg price * quantity).
 
 Usage:
@@ -321,6 +327,22 @@ def _classify_symbol(symbol):
         return "SENSEX"
     if "NIFTY" in upper:
         return "NIFTY"
+    # MCX commodities — each mini/micro variant is checked before its
+    # full-size name, the same reasoning as BANKNIFTY before NIFTY above:
+    # "GOLDM" and "SILVERM" both contain "GOLD"/"SILVER" as a prefix, so the
+    # full-size check would otherwise win first and misclassify the mini.
+    if "GOLDM" in upper:
+        return "GOLDM"
+    if "GOLD" in upper:
+        return "GOLD"
+    if "SILVERM" in upper:
+        return "SILVERM"
+    if "SILVER" in upper:
+        return "SILVER"
+    if "CRUDEOIL" in upper:
+        return "CRUDEOIL"
+    if "NATURALGAS" in upper:
+        return "NATURALGAS"
     return ""
 
 
@@ -566,11 +588,122 @@ def _banknifty_lot_size(d):
     return Decimal("30")
 
 
+# MCX lot sizes — confirmed by the desk as the QUANTITY-WISE divisor they
+# actually trade per broker/exchange convention (not necessarily the raw
+# exchange physical contract size — e.g. GOLD here is 10, matching MCX's
+# separate GOLDTEN contract rather than the 1 kg standard GOLD contract).
+# Static for now (no date history like the equity ones above); if MCX ever
+# revises one, add a date check here the same way _nifty_lot_size etc. do.
+def _crudeoil_lot_size(d):
+    return Decimal("100")
+
+
+def _gold_lot_size(d):
+    return Decimal("10")
+
+
+def _goldm_lot_size(d):
+    # GOLDM = GOLDMINI: 1 lot = 10 (not 100) — corrected by the desk
+    # 27-11-2026 after the original 100 figure produced impossible
+    # fractional-lot results (see _order_lots' docstring for the bigger
+    # MCX quantity-convention fix this came with).
+    return Decimal("10")
+
+
+def _naturalgas_lot_size(d):
+    return Decimal("1250")
+
+
+def _silver_lot_size(d):
+    return Decimal("30")
+
+
+def _silverm_lot_size(d):
+    return Decimal("5")
+
+
 _LOT_SIZE_BY_SEGMENT = {
     "NIFTY": _nifty_lot_size,
     "SENSEX": _sensex_lot_size,
     "BANKNIFTY": _banknifty_lot_size,
+    "CRUDEOIL": _crudeoil_lot_size,
+    "GOLD": _gold_lot_size,
+    "GOLDM": _goldm_lot_size,
+    "NATURALGAS": _naturalgas_lot_size,
+    "SILVER": _silver_lot_size,
+    "SILVERM": _silverm_lot_size,
 }
+
+
+def _order_lots(qty, segment, trade_date):
+    """Lots traded by one order — abs(qty) for an MCX segment, abs(qty) /
+    that segment's lot size everywhere else.
+
+    Confirmed with the desk 27-11-2026: unlike the Stocks orderbook/MLOB,
+    where Quantity is the underlying contract quantity (so dividing by the
+    lot size recovers the lot count — e.g. a 160-quantity SENSEX order with
+    a 20 lot size is 8 lots), an MCX export's Quantity column is ALREADY the
+    lot count. Observed MCX quantities across a real file never exceed 10,
+    and MCX contracts only trade in whole lots (a GOLDMINI lot is 10 units —
+    nobody trades 1 unit of it), so dividing an already-lot-count value by
+    the lot size a second time produced impossible fractional lots (2 real
+    orders rounding to "0 lots" is what surfaced this).
+
+    See _order_real_qty() below for the matching fix to Trade Value and the
+    Quantity column — both need the real underlying quantity, not the lot
+    count alone, and the desk confirmed 28-11-2026 that the lot size value
+    already held (how many units one lot represents) is exactly what
+    recovers it."""
+    qty = abs(qty)
+    if segment in MCX_SEGMENTS:
+        return qty
+    return qty / _LOT_SIZE_BY_SEGMENT[segment](trade_date)
+
+
+def _order_real_qty(qty, segment, trade_date):
+    """The real underlying quantity behind one order — qty itself for a
+    Stocks segment (Quantity there already IS the underlying quantity), or
+    qty * lot size for an MCX segment, where Quantity is the LOT COUNT (see
+    _order_lots). Trade Value (price * real quantity) and the report's
+    Quantity column both read off this, not the raw lot count alone —
+    confirmed with the desk 28-11-2026 that Avg Price is a per-UNIT premium,
+    so lot count alone would understate Trade Value by a factor of the lot
+    size (e.g. a 1-lot, 10-unit GOLDM order at premium 21 is really worth
+    21 * 10 = 210, not 21)."""
+    qty = abs(qty)
+    if segment in MCX_SEGMENTS:
+        return qty * _LOT_SIZE_BY_SEGMENT[segment](trade_date)
+    return qty
+
+# ---------------------------------------------------------------------------
+# Report scope — STOCKS (NIFTY/SENSEX/BANKNIFTY, the original report) vs MCX
+# (CRUDEOIL/GOLD/GOLDM/NATURALGAS/SILVER/SILVERM). The SAME orderbook/MLOB
+# export can carry both kinds of rows mixed together (NSE-NFO/BSE-BFO
+# alongside MCX), so a report run must filter to ONE scope's rows only —
+# see set_report_scope() below, called once per run before any file is read.
+# ---------------------------------------------------------------------------
+
+STOCKS_SEGMENTS = ("NIFTY", "SENSEX", "BANKNIFTY")
+MCX_SEGMENTS = ("CRUDEOIL", "GOLD", "GOLDM", "NATURALGAS", "SILVER", "SILVERM")
+
+_REPORT_SCOPES = {
+    "STOCKS": {
+        "segments": STOCKS_SEGMENTS,
+        "exchanges": frozenset({"BFO", "NFO"}),
+        "session": ("09:15", "15:40"),
+    },
+    "MCX": {
+        "segments": MCX_SEGMENTS,
+        "exchanges": frozenset({"MCX"}),
+        # the desk's confirmed MCX premium-fetch window (3:30 PM to 11:55
+        # PM) doubles as the order-classification session here too — an
+        # MCX order outside it is "Out of market order" the same way an
+        # equity order outside 09:15-15:40 is.
+        "session": ("15:30", "23:55"),
+    },
+}
+
+_CURRENT_REPORT_SCOPE = "STOCKS"
 
 
 # ---------------------------------------------------------------------------
@@ -672,7 +805,12 @@ def _order_category(tag):
     return "normal"
 
 
-FO_EXCHANGES = {"BFO", "NFO"}
+# Mutable module-level defaults — set_report_scope() below switches both for
+# the REST OF THE CURRENT RUN. Streamlit serves one report generation at a
+# time per session (the Process button runs synchronously), so a module-level
+# switch here is safe and far simpler than threading a scope parameter through
+# every function from read_orderbook() down to is_out_of_market().
+FO_EXCHANGES = _REPORT_SCOPES["STOCKS"]["exchanges"]
 
 # An order that never reached the exchange carries no exchange timestamp. The
 # OMS writes that as a blank or as year 0001 — .NET's DateTime.MinValue, not a
@@ -686,8 +824,7 @@ _TS_YEAR = re.compile(r"\b(\d{4})\b")
 # auction runs to 15:35, but F&O keeps trading to 15:40 — which is why the book
 # is NOT cut at 15:30. Compared as "HH:MM" text, which orders correctly because
 # the hour is zero-padded.
-SESSION_START = "09:15"
-SESSION_END = "15:40"
+SESSION_START, SESSION_END = _REPORT_SCOPES["STOCKS"]["session"]
 
 # Orders stamped outside that window are KEPT and reported under their own
 # heading rather than dropped. They were being discarded, which hid 30,495 rows
@@ -697,8 +834,42 @@ SESSION_END = "15:40"
 OUT_OF_MARKET = "Out of market order"
 
 
+def set_report_scope(scope):
+    """Switch FO_EXCHANGES and the SESSION_START/SESSION_END window between
+    "STOCKS" (NIFTY/SENSEX/BANKNIFTY, NFO/BFO, 09:15-15:40 — the original
+    report, and the default) and "MCX" (CRUDEOIL/GOLD/GOLDM/NATURALGAS/
+    SILVER/SILVERM, MCX exchange, 15:30-23:55).
+
+    Call this ONCE, before read_orderbook()/read_mlob() or anything that
+    calls them, for a given report run — it is a module-level switch (see
+    the note above FO_EXCHANGES), not a per-call parameter."""
+    global FO_EXCHANGES, SESSION_START, SESSION_END, _CURRENT_REPORT_SCOPE
+    key = str(scope or "STOCKS").upper()
+    if key not in _REPORT_SCOPES:
+        raise ValueError(f"unknown report scope {scope!r} — expected "
+                        f"one of {sorted(_REPORT_SCOPES)}")
+    cfg = _REPORT_SCOPES[key]
+    FO_EXCHANGES = cfg["exchanges"]
+    SESSION_START, SESSION_END = cfg["session"]
+    _CURRENT_REPORT_SCOPE = key
+
+
+def current_report_scope():
+    """"STOCKS" or "MCX" — whichever set_report_scope() last selected."""
+    return _CURRENT_REPORT_SCOPE
+
+
+def current_scope_segments():
+    """The ordered segment tuple for the CURRENT report scope — e.g. used to
+    pick which Trade Value index cards to build, and by portfolio.py to keep
+    an MLOB's rows scoped to the same market as everything else in the run."""
+    return _REPORT_SCOPES[_CURRENT_REPORT_SCOPE]["segments"]
+
+
 def is_out_of_market(minute):
-    """True when an exchange timestamp falls outside 09:15–15:40.
+    """True when an exchange timestamp falls outside the current report
+    scope's trading session (09:15-15:40 for Stocks, 15:30-23:55 for MCX —
+    see set_report_scope).
 
     Judged on the EXCHANGE clock, like every other time in the report — order
     time is when the OMS sent it, which can differ by the round trip."""
@@ -725,9 +896,13 @@ def _has_exchange_time(text):
 
 def read_orderbook(source, name=None, all_statuses=False):
     """Parse an orderbook CSV/Excel into Order tuples. Rows that never traded
-    (status != COMPLETE), sit on a non-F&O exchange (anything but BFO / NFO —
-    e.g. NSE cash rows like NIFTYBEES-EQ) or belong to none of the three
-    segments are dropped.
+    (status != COMPLETE), sit on an exchange outside the CURRENT report scope
+    (FO_EXCHANGES — BFO/NFO for Stocks, e.g. NSE cash rows like NIFTYBEES-EQ
+    are dropped; MCX for an MCX run, where an NFO/BFO row is what gets
+    dropped instead — see set_report_scope) or belong to none of that
+    scope's segments are dropped. The SAME file can carry both kinds of rows
+    mixed together; this is what keeps a Stocks run and an MCX run from ever
+    seeing each other's orders.
 
     `all_statuses=True` keeps the non-COMPLETE rows (rejected / cancelled /
     failed) as well — they carry no traded quantity, so they feed only the
@@ -784,13 +959,15 @@ def read_orderbook(source, name=None, all_statuses=False):
                        "component and may merge distinct orders",
                        "Order Time" if i_time is None else "Exchange Time")
 
-    # STRICT: only NFO and BFO. Previously the filter was skipped entirely when
-    # the file carried no Exchange column, which let a cash or currency row
+    # STRICT: only the current scope's exchange(s) — see FO_EXCHANGES /
+    # set_report_scope. Previously the filter was skipped entirely when the
+    # file carried no Exchange column, which let a cash or currency row
     # through unchallenged — the one case where the filter mattered most.
     if i_exchange is None:
         raise ValueError(
-            "orderbook has no Exchange column — NFO/BFO cannot be enforced, and "
-            "cash rows would be counted as F&O. Re-export with the column.")
+            f"orderbook has no Exchange column — {'/'.join(sorted(FO_EXCHANGES))} "
+            "cannot be enforced, and cash rows would be counted as F&O. "
+            "Re-export with the column.")
 
     orders = []
     no_exch_time = after_close = 0
@@ -1277,6 +1454,18 @@ def aggregate(rows, allocations=None, std_multiplier=None, type_map=None, dte=No
     Users are grouped on their canonical id, so "4101961" and "04101961"
     are the same user; the report shows the zero-padded form when known.
 
+    The SERVER a row groups under is the MATCHED MTM account's, not
+    necessarily the order's own — same "cross-panel bleed" correction
+    order_summary() already applies: every MStech panel shares one server,
+    so a handful of orders export tagged with a server the account does not
+    actually live on. Confirmed with the desk 28-11-2026 against a real MCX
+    file: VS31 is a pure-GOLDM server and VS32 pure-SILVER per the MLOB, yet
+    the orderbook had 2 GOLDM orders landing under VS32 and 4 SILVER orders
+    under VS31 — without this, those few stray orders would fragment one
+    account's Trade Value across two server rows and disagree with Orders
+    Summary about which server the activity belongs to. An order whose user
+    has no MTM entry still groups under its own server (nothing to match).
+
     `type_map` classifies each (user key, server key) account as "Int" or
     "Pos+Int" (the segregation classification); the Lots per Cr statistics
     and outlier bands are then computed per (date, algo, type) group.
@@ -1296,7 +1485,16 @@ def aggregate(rows, allocations=None, std_multiplier=None, type_map=None, dte=No
         shown = display.get(user_key)
         if shown is None or (row.user_id.isdigit() and len(row.user_id) > len(shown)):
             display[user_key] = row.user_id
-        key = (row.trade_date, row.server, user_key, row.segment)
+        # _pick_allocation only actually USES the passed-in server to
+        # disambiguate when this user_key has more than one MTM entry (a
+        # genuinely different account per server) — for the common
+        # single-entry case it returns that entry regardless, so passing the
+        # order's own (possibly stray) server here is safe: it still finds
+        # the right account, whose OWN server is what the group then uses.
+        _entry_for_server = _pick_allocation(allocations, user_key, row.server)
+        group_server = (_server_key(_entry_for_server["server"])
+                        if _entry_for_server else row.server)
+        key = (row.trade_date, group_server, user_key, row.segment)
         group = groups.get(key)
         if group is None:
             group = groups[key] = {
@@ -1305,11 +1503,11 @@ def aggregate(rows, allocations=None, std_multiplier=None, type_map=None, dte=No
                 "lots": Decimal("0"),
                 "trade_value": Decimal("0"),
             }
-        lot_size = _LOT_SIZE_BY_SEGMENT[row.segment](row.trade_date)
+        real_qty = _order_real_qty(row.qty, row.segment, row.trade_date)
         group["order_count"] += 1
-        group["quantity"] += row.qty
-        group["lots"] += abs(row.qty) / lot_size
-        group["trade_value"] += row.avg_price * row.qty
+        group["quantity"] += real_qty
+        group["lots"] += _order_lots(row.qty, row.segment, row.trade_date)
+        group["trade_value"] += row.avg_price * real_qty
 
     out = []
     for (trade_date, server, user_key, segment), group in groups.items():
@@ -1907,8 +2105,7 @@ def lots_timeline(orders, allocations=None, deduped=True):
             continue                      # pending: live, in none of the series
         entry = _pick_allocation(allocations, _user_key(row.user_id), row.server)
         algo = str(entry["algo"]) if entry and entry["algo"] else "—"
-        lot_size = _LOT_SIZE_BY_SEGMENT[row.segment](row.trade_date)
-        lots = abs(row.qty) / lot_size
+        lots = _order_lots(row.qty, row.segment, row.trade_date)
         bucket = per_index.setdefault(row.segment, {})
         for cat in cats:                  # `complete` AND the part it belongs to
             key = (row.minute, algo, cat)
@@ -1942,7 +2139,11 @@ def volume_timeline(orders):
         if row.status != "COMPLETE" or not row.minute:
             continue
         bucket = per_index.setdefault(row.segment, {})
-        bucket[row.minute] = bucket.get(row.minute, Decimal("0")) + abs(row.qty)
+        # real underlying quantity, not the raw qty field — for MCX that
+        # field is the LOT COUNT (see _order_real_qty), and this must stay
+        # comparable to the exchange's own contract-unit volume figure
+        bucket[row.minute] = (bucket.get(row.minute, Decimal("0"))
+                              + _order_real_qty(row.qty, row.segment, row.trade_date))
     return {index: [[m, float(q)] for m, q in sorted(b.items())]
             for index, b in per_index.items()}
 
@@ -1988,10 +2189,9 @@ def strike_report(orders, allocations=None, bands=None):
         server_key = _server_key(row.server)
         algo = entry["algo"] if entry else server_algo.get(server_key, "")
         by_algo_server.setdefault((algo, server_key), set()).add(contract)
-        lot_size = _LOT_SIZE_BY_SEGMENT[row.segment](row.trade_date)
         group = per_strike.setdefault(contract, {"lots": Decimal("0"), "order_count": 0,
                                                  "breakdown": {}})
-        lots = abs(row.qty) / lot_size
+        lots = _order_lots(row.qty, row.segment, row.trade_date)
         group["lots"] += lots
         group["order_count"] += 1
         # per (algo, trade kind) split — feeds the chain's hedge/var/sqoff/algo filters

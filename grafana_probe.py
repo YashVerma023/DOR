@@ -93,12 +93,23 @@ CREDENTIALS = _HERE / "grafana_credentials.json"
 _UID_IN_URL = re.compile(r"/d/([^/?#]+)")
 
 
-def load_credentials(path=CREDENTIALS):
-    """[{url, uid, panel, index, user, password, verify_ssl}, …] — the instances.
+def load_credentials(path=CREDENTIALS, group="instances"):
+    """[{url, uid, panel, index, user, password, verify_ssl}, …] — the instances
+    in config key `group`.
 
-    A LIST, not a map keyed by index: which index an instance runs changes day
-    to day, so that mapping cannot live in a file. `index` is None unless it
-    was pinned; `resolve()` fills it in by asking the instance.
+    `group="instances"` (default) is the 3 rotating Stocks dashboards — "which
+    index an instance runs changes day to day" (see below), so `index` is
+    usually None there, filled in by asking the instance.
+
+    `group="mcx_instances"` is the 6 dedicated, non-rotating MCX dashboards —
+    each `"index"` is a hand-set PIN (there is nothing to auto-detect: MCX
+    price levels don't fit grafana_probe's own INDEX_BANDS, and there is no
+    rotation to begin with, since each MCX commodity has its own dashboard).
+
+    A LIST, not a map keyed by index: for `group="instances"`, which index an
+    instance runs changes day to day, so that mapping cannot live in a file.
+    `index` is None unless it was pinned; `resolve()` fills it in by asking
+    the instance.
 
     The dashboard URL is accepted exactly as copied from the browser — the base
     host, the uid and the slug are all read out of it, because that is the
@@ -113,12 +124,13 @@ def load_credentials(path=CREDENTIALS):
         raise SystemExit(f"{path} is not valid JSON ({exc})")
 
     defaults = raw.get("defaults") or {}
-    entries = raw.get("instances")
-    if entries is None:
+    entries = raw.get(group)
+    if entries is None and group == "instances":
         # the older shape, keyed by index. Still read, so an old file works,
         # but the index it names is now only a PIN — see the module docstring.
         entries = [dict(cfg or {}, index=name)
                    for name, cfg in (raw.get("indexes") or {}).items()]
+    entries = entries or []
 
     out = []
     for cfg in entries:
@@ -133,6 +145,11 @@ def load_credentials(path=CREDENTIALS):
             "url": f"{parsed.scheme}://{parsed.netloc}",
             "uid": found.group(1) if found else None,
             "panel": cfg.get("panel") or defaults.get("panel") or None,
+            # Only an MCX dashboard entry carries this — its SECOND panel,
+            # "Index" (day price series), the MCX substitute for yfinance's
+            # intraday series since MCX has no yfinance ticker. None for a
+            # Stocks instance, which has no such panel.
+            "index_panel": cfg.get("index_panel") or defaults.get("index_panel") or None,
             "index": (str(cfg["index"]).upper() if cfg.get("index") else None),
             "user": cfg.get("user") or defaults.get("user"),
             "password": cfg.get("password") or defaults.get("password"),
@@ -145,8 +162,8 @@ def load_credentials(path=CREDENTIALS):
         out.append(entry)
     if not out:
         raise SystemExit(
-            f"  {path} has no instance with a url filled in.\n"
-            "  Paste each dashboard URL into instances[].url and re-run.")
+            f"  {path} has no {group!r} entry with a url filled in.\n"
+            f"  Paste each dashboard URL into {group}[].url and re-run.")
     return out
 
 
@@ -195,17 +212,22 @@ def instance_index(session, url, datasource):
     return None, level
 
 
-def resolve(config=None, want=None):
+def resolve(config=None, want=None, group="instances"):
     """{index: {**cfg, session, targets, datasource, level}} for what is up.
 
     One pass: connect, read the panel's query, ask the instance which index it
     is on. Everything the fetch needs is carried back, so nothing is fetched
     twice. An unreachable instance is skipped with its reason recorded rather
-    than killing the run — one Grafana being down should not cost the other."""
+    than killing the run — one Grafana being down should not cost the other.
+
+    `group` picks which config-file list to read (see load_credentials) —
+    "instances" (default, the 3 rotating Stocks dashboards) or
+    "mcx_instances" (the 6 pinned, dedicated MCX dashboards). Ignored when
+    `config` is given explicitly."""
     resolved, problems = {}, {}
     # `is None`, not truthiness: an empty list means "no instances", and must
     # not quietly reload the real config file and go to the network
-    for cfg in (load_credentials() if config is None else config):
+    for cfg in (load_credentials(group=group) if config is None else config):
         label = cfg["index"] or cfg["url"]
         try:
             session, _ = session_for(cfg)

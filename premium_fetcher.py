@@ -37,7 +37,7 @@ import pathlib
 import sys
 from datetime import date, datetime, timedelta
 
-from grafana_probe import post_query, resolve
+from grafana_probe import _panel_targets, post_query, resolve
 
 # the abbreviations the existing filenames use
 ABBR = {"NIFTY": "NF", "SENSEX": "SX", "BANKNIFTY": "BNF"}
@@ -131,14 +131,19 @@ def fetch_resolved(inst, day, start_at=None, end_at=None):
                         inst["datasource"], start, end)
 
 
-def fetch(index, day, config=None, start_at=None, end_at=None):
+def fetch(index, day, config=None, start_at=None, end_at=None, group="instances"):
     """[[datetime, value], ...] for one index on one day.
 
     Finds the instance RUNNING that index today rather than the one a config
     file says owns it — the hosts rotate, and a stale mapping would return the
-    other index's premium under this index's filename."""
+    other index's premium under this index's filename.
+
+    `group="mcx_instances"` switches to the 6 pinned, dedicated MCX
+    dashboards instead of the 3 rotating Stocks ones — pass it (together with
+    `start_at="15:30", end_at="23:55"`, MCX's own session window) for a
+    CRUDEOIL/GOLD/GOLDM/NATURALGAS/SILVER/SILVERM `index`."""
     index = str(index).upper()
-    found, problems = resolve(config, want=[index])
+    found, problems = resolve(config, want=[index], group=group)
     inst = found.get(index)
     if inst is None:
         detail = "; ".join(f"{k}: {v}" for k, v in problems.items())
@@ -148,6 +153,46 @@ def fetch(index, day, config=None, start_at=None, end_at=None):
             + ". Instances rotate between indexes — check the dashboards, or "
               "pin one with \"index\" in grafana_credentials.json.")
     return fetch_resolved(inst, day, start_at, end_at)
+
+
+def fetch_index_series(index, day, config=None, start_at=None, end_at=None,
+                       group="mcx_instances"):
+    """[[datetime, value], ...] — the day's price series from an MCX
+    dashboard's own "Index" panel (its configured `index_panel`, e.g. 12).
+
+    This is the MCX substitute for yfinance's intraday series in the
+    Intraday Charts section — MCX has no yfinance ticker, so there is no
+    High/Low/1-minute-close source for it the way marketdata.py's
+    fetch_index_levels() supplies for NIFTY/SENSEX/BANKNIFTY. Each MCX
+    dashboard carries this as a SECOND panel alongside Synthetic Premium
+    (panel 11) — confirmed live 26-11-2026 via the Grafana UI, real data in
+    the MCX session window.
+
+    Reuses the same instance resolution as fetch() (group="mcx_instances" by
+    default, since the Index panel only exists on the MCX dashboards), then
+    queries that dashboard's OTHER panel instead of the premium one."""
+    index = str(index).upper()
+    found, problems = resolve(config, want=[index], group=group)
+    inst = found.get(index)
+    if inst is None:
+        detail = "; ".join(f"{k}: {v}" for k, v in problems.items())
+        raise SystemExit(
+            f"no Grafana instance is running {index} right now"
+            + (f" ({detail})" if detail else "")
+            + ". Instances rotate between indexes — check the dashboards, or "
+              "pin one with \"index\" in grafana_credentials.json.")
+    panel_id = inst.get("index_panel")
+    if not panel_id:
+        raise SystemExit(
+            f"{index}: no \"index_panel\" set for its dashboard in "
+            "grafana_credentials.json — nothing to query for the day price "
+            "series (this is separate from \"panel\", which is the "
+            "Synthetic Premium one).")
+    targets, datasource = _panel_targets(inst["session"], inst["url"],
+                                         inst["uid"], panel_id)
+    start, end = window(day, start_at, end_at)
+    return fetch_series(inst["session"], inst["url"], targets, datasource,
+                        start, end)
 
 
 def filename(index, day):

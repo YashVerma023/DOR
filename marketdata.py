@@ -49,6 +49,18 @@ INDEX_SYMBOLS = {
 # hover point than the full name.
 INDEX_ABBR = {"NIFTY": "NF", "BANKNIFTY": "BNF", "SENSEX": "SX"}
 
+# The MCX commodities report scope's own symbol universe — kept in sync by
+# hand with tradevalue.MCX_SEGMENTS (this module intentionally does not
+# import tradevalue at module level, to keep the two modules decoupled the
+# way they already were). No Yahoo ticker exists for any of these (MCX has
+# no yfinance listing), so fetch_index_levels()/_intraday() never resolve
+# them — the MCX "Index" Grafana panel (see premium_fetcher's group=
+# "mcx_instances") is what stands in for day High/Low instead. These DO have
+# Fyers option-chain + history support, just via a dated FUT underlying
+# rather than a static one — see resolve_mcx_underlying() below.
+MCX_SYMBOLS = ("CRUDEOIL", "GOLD", "GOLDM", "NATURALGAS", "SILVER", "SILVERM")
+MCX_ABBR = {s: s for s in MCX_SYMBOLS}
+
 # Intraday granularity offered for the charts. Yahoo only serves 1m for the
 # last ~30 days and 5m/15m for ~60, so a request for an older date returns
 # nothing at these intervals while the daily bar still resolves.
@@ -468,6 +480,84 @@ FYERS_INDEX_SYMBOLS = {
     "SENSEX": "BSE:SENSEX-INDEX",
 }
 
+# MCX commodities have no generic/evergreen underlying the way the indexes
+# above do (Fyers' own symbology docs list only dated contracts for MCX:
+# MCX:CRUDEOIL20OCTFUT, MCX:GOLD20DECFUT, etc) — confirmed live 27-11-2026
+# via check_mcx_symbols.py: a BARE "MCX:<ROOT>" always errors (code -300,
+# "Please provide a valid symbol"), but ANY currently-listed dated FUT
+# symbol works as the optionchain underlying and resolves the FULL expiry
+# calendar for that commodity, not just that one contract's own strikes.
+_MCX_MONTH_CODE = {1: "JAN", 2: "FEB", 3: "MAR", 4: "APR", 5: "MAY", 6: "JUN",
+                   7: "JUL", 8: "AUG", 9: "SEP", 10: "OCT", 11: "NOV", 12: "DEC"}
+
+
+def _mcx_month_codes(day, months_ahead=3):
+    """[(YY, MMM), ...] for `day`'s month plus the next `months_ahead` —
+    there is no "whichever one is current" wildcard, so the nearest few
+    monthly contract codes are tried in order until one resolves."""
+    out = []
+    y, m = day.year, day.month
+    for _ in range(months_ahead + 1):
+        out.append((str(y % 100).zfill(2), _MCX_MONTH_CODE[m]))
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+    return out
+
+
+# {(root, day): symbol or None} — resolving costs one paced Fyers call per
+# candidate month tried, so a root already resolved today is not re-probed
+# for the rest of this process's life. Cleared implicitly by process
+# restart; a new day naturally gets a new cache key anyway.
+_mcx_underlying_cache = {}
+
+
+def resolve_mcx_underlying(client, root, day=None):
+    """The nearest currently-listed MCX:<ROOT>{YY}{MMM}FUT symbol for one of
+    MCX_SYMBOLS, or None if nothing in the next few months resolves (verified
+    against a live account 27-11-2026 — see the MCX note above
+    FYERS_INDEX_SYMBOLS). Call this is used as the Fyers "underlying" for
+    both the option-chain expiry lookup and the option volume walk, in place
+    of FYERS_INDEX_SYMBOLS.get(index) for the three indexes that DO have a
+    static one."""
+    day = _as_date(day) if day else date.today()
+    cache_key = (root, day)
+    if cache_key in _mcx_underlying_cache:
+        return _mcx_underlying_cache[cache_key]
+    resolved = None
+    for yy, mmm in _mcx_month_codes(day):
+        candidate = f"MCX:{root}{yy}{mmm}FUT"
+        # _paced_once, not _throttled: most candidates are EXPECTED to fail
+        # (see _paced_once's own docstring) — retrying each one would make
+        # every cold resolve take minutes for nothing
+        resp = _paced_once(client.optionchain,
+                           {"symbol": candidate, "strikecount": 1, "timestamp": ""})
+        data = resp.get("data") or {}
+        if resp.get("s") != "error" and (data.get("expiryData") or data.get("optionsChain")):
+            resolved = candidate
+            break
+    _mcx_underlying_cache[cache_key] = resolved
+    if resolved:
+        logger.info("MCX %s: resolved underlying %s", root, resolved)
+    else:
+        logger.warning("MCX %s: no dated FUT symbol in the next few months "
+                       "resolved against Fyers' optionchain", root)
+    return resolved
+
+
+def _underlying_symbol(client, index, day):
+    """The Fyers option-chain underlying for `index` — the static symbol for
+    a Stocks index (NIFTY/BANKNIFTY/SENSEX), or the nearest resolved dated
+    FUT contract for an MCX commodity (see resolve_mcx_underlying). None if
+    `index` is neither."""
+    symbol = FYERS_INDEX_SYMBOLS.get(index)
+    if symbol:
+        return symbol
+    if index in MCX_SYMBOLS:
+        return resolve_mcx_underlying(client, index, day)
+    return None
+
 
 # Credentials supplied by the running app rather than the file. A hosted
 # deployment (Streamlit Community Cloud) has an EPHEMERAL filesystem and the
@@ -801,12 +891,34 @@ def _throttled(call, *args):
         return resp
 
 
+def _paced_once(call, *args):
+    """One Fyers Data-API call: PACED, same as _throttled(), but with NO
+    retry on a non-rate-limit error.
+
+    For resolve_mcx_underlying()'s candidate walk, where most candidates are
+    EXPECTED to fail — an unlisted or already-expired dated contract returns
+    a clean, immediate "invalid symbol" straight away, not a transient blip —
+    so _throttled()'s exponential backoff (up to ~31s PER bad candidate,
+    confirmed live: a 6-root x up to-4-candidate walk timed out well past
+    120s before this existed) would make every cold MCX resolve glacially
+    slow for nothing. Still shares _last_fyers_call and the lock, so it
+    counts against the same pacing budget as every other Fyers call."""
+    global _last_fyers_call
+    with _fyers_call_lock:
+        wait_for_pace = _FYERS_MIN_INTERVAL - (time.monotonic() - _last_fyers_call)
+        if wait_for_pace > 0:
+            time.sleep(wait_for_pace)
+        resp = call(*args) or {}
+        _last_fyers_call = time.monotonic()
+        return resp
+
+
 def _chain_symbols(client, index, day, expiry):
     """(option symbols, expiry date, reason) for one index's expiry.
 
     The chain is a LIVE endpoint: it lists only expiries that have not passed.
     `expiry` (a date, optional) picks one; without it the nearest is used."""
-    underlying = FYERS_INDEX_SYMBOLS.get(index)
+    underlying = _underlying_symbol(client, index, day)
     if not underlying:
         return [], None, f"{index} has no Fyers underlying symbol"
 
@@ -916,14 +1028,17 @@ def chain_expiries(index):
     creds = load_fyers_credentials()
     if not creds:
         return [], "no Fyers token"
-    underlying = FYERS_INDEX_SYMBOLS.get(index)
-    if not underlying:
-        return [], f"{index} has no Fyers underlying symbol"
     try:
         from fyers_apiv3 import fyersModel
         client = fyersModel.FyersModel(client_id=creds["client_id"],
                                        token=creds["access_token"],
                                        is_async=False)
+        # the client has to exist BEFORE the underlying can be resolved for
+        # an MCX root (it probes Fyers itself — see resolve_mcx_underlying),
+        # unlike the Stocks indexes' static FYERS_INDEX_SYMBOLS lookup
+        underlying = _underlying_symbol(client, index, date.today())
+        if not underlying:
+            return [], f"{index} has no Fyers underlying symbol"
         chain = _throttled(client.optionchain,
                            {"symbol": underlying, "strikecount": 1,
                             "timestamp": ""})
@@ -951,7 +1066,8 @@ def chain_expiries(index):
 # Volume workbook — the file volume_fetcher.py writes, uploaded to the report
 # ---------------------------------------------------------------------------
 
-VOLUME_SHEETS = {"nifty": "NIFTY", "sensex": "SENSEX", "banknifty": "BANKNIFTY"}
+VOLUME_SHEETS = {"nifty": "NIFTY", "sensex": "SENSEX", "banknifty": "BANKNIFTY",
+                 **{s.lower(): s for s in MCX_SYMBOLS}}
 
 
 def read_volume_sheets(source):
